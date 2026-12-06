@@ -1,0 +1,334 @@
+"""Comprehensive unit tests for Test the Tests (`ttt`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = TESTS_DIR.parent
+
+# Locate ttt.py in either gh layout (ttt/scripts or skills/ttt/scripts) or raw layout (src)
+CANDIDATE_SRC_DIRS = [
+    PROJECT_ROOT / "src",
+    PROJECT_ROOT / "test-the-tests" / "scripts",
+    PROJECT_ROOT / "skills" / "ttt" / "scripts",
+]
+for cand in CANDIDATE_SRC_DIRS:
+    if (cand / "ttt.py").is_file():
+        if str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+        break
+
+import ttt  # noqa: E402
+from engine.models import DEFAULT_OPERATORS  # noqa: E402
+from engine.mutator import generate_mutants  # noqa: E402
+from engine.runner import run_mutation_scan  # noqa: E402
+
+
+def _sha256_tree(root: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for p in sorted(root.rglob("*.py")):
+        hashes[str(p.relative_to(root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return hashes
+
+
+class TestMutatorOperators(unittest.TestCase):
+    def test_all_eight_operators_generate_mutants(self) -> None:
+        sample = '''
+def check(a: int, b: int, flag: bool, items: list[int]) -> int:
+    if not flag and a < 10:
+        raise ValueError("bad")
+    if a == b or a in items:
+        try:
+            x = a + 1
+        except RuntimeError:
+            x = 0
+        return x
+    return a * 2
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sample.py"
+            p.write_text(sample, encoding="utf-8")
+            muts = generate_mutants([p], root_dir=Path(tmp), max_mutants=100)
+            ops = {m.operator for m in muts}
+            for expected in DEFAULT_OPERATORS:
+                self.assertIn(expected, ops, f"Missing operator {expected}")
+
+
+class TestMutationRunnerAndFixtures(unittest.TestCase):
+    def test_mirage_tax_has_surviving_mutants_and_never_modifies_source(self) -> None:
+        demo_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        before_hashes = _sha256_tree(demo_dir)
+        report = run_mutation_scan(
+            demo_dir / "tax_engine.py",
+            tests=str(demo_dir / "test_tax.py"),
+            max_mutants=60,
+            timeout=3.0,
+            save_snapshot=False,
+        )
+        after_hashes = _sha256_tree(demo_dir)
+        self.assertEqual(before_hashes, after_hashes, "Original source files were modified!")
+        self.assertTrue(report.baseline.passed)
+        self.assertGreaterEqual(report.counts["SURVIVED"], 5)
+        self.assertGreater(report.counts["KILLED"], 0)
+        self.assertLess(report.kill_score, 90)
+
+    def test_clean_module_control_fixture_passes_cleanly(self) -> None:
+        clean_dir = PROJECT_ROOT / "examples" / "mirage-tax" / "clean_module"
+        report = run_mutation_scan(clean_dir, max_mutants=40, timeout=3.0, save_snapshot=False)
+        self.assertTrue(report.baseline.passed)
+        self.assertEqual(report.counts["SURVIVED"], 0)
+        self.assertEqual(report.kill_score, 100)
+
+    def test_repaired_suite_improves_kill_score(self) -> None:
+        demo_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        weak = run_mutation_scan(
+            demo_dir / "tax_engine.py",
+            tests=str(demo_dir / "test_tax.py"),
+            save_snapshot=False,
+        )
+        strong = run_mutation_scan(
+            demo_dir / "tax_engine.py",
+            tests=str(demo_dir / "repaired_test_tax.py"),
+            save_snapshot=False,
+        )
+        self.assertGreater(strong.kill_score, weak.kill_score)
+        self.assertEqual(strong.counts["SURVIVED"], 0)
+
+    def test_timeout_unknown_and_invalid_classification(self) -> None:
+        src = '''
+import logging
+
+class Box:
+    def __init__(self, v: int) -> None:
+        self.v = v
+
+    def __repr__(self) -> str:
+        return "Box(" + str(self.v) + ")"
+
+def spin_until_zero(n: int) -> int:
+    unused_note = 42
+    logging.debug("spinning")
+    total = 0
+    while n > 0:
+        total += n
+        n -= 1
+    return total
+'''
+        test_src = '''
+import unittest
+from mod import Box, spin_until_zero
+
+class TestMod(unittest.TestCase):
+    def test_box_and_spin(self):
+        b = Box(3)
+        self.assertEqual(b.v, 3)
+        self.assertEqual(spin_until_zero(3), 6)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mod.py").write_text(src, encoding="utf-8")
+            (root / "test_mod.py").write_text(test_src, encoding="utf-8")
+            report = run_mutation_scan(
+                root / "mod.py",
+                tests=str(root / "test_mod.py"),
+                max_mutants=60,
+                timeout=0.5,
+                save_snapshot=False,
+            )
+            statuses = {m.status for m in report.mutants}
+            self.assertIn("TIMEOUT", statuses, "Expected TIMEOUT from loop mutation `n -= 1` -> `n += 1`")
+            self.assertIn("UNKNOWN", statuses, "Expected UNKNOWN from __repr__/logging/unused local")
+
+    def test_baseline_failure_reported_honestly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (root / "test_app.py").write_text(
+                "import unittest\nfrom app import add\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.assertEqual(add(1, 2), 99)\n",
+                encoding="utf-8",
+            )
+            report = run_mutation_scan(root, save_snapshot=False)
+            self.assertFalse(report.baseline.passed)
+            self.assertEqual(report.verdict, "Dead on Arrival")
+
+
+class TestCliOptionsAndSubcommands(unittest.TestCase):
+    def test_dry_run_does_not_write_files_or_execute_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "report.json"
+            base_file = Path(tmp) / ".ttt" / "baseline.json"
+            demo_dir = PROJECT_ROOT / "examples" / "mirage-tax" / "clean_module"
+            rc = ttt.main(["scan", str(demo_dir), "--dry-run", "--format", "json", "--output", str(out_file)])
+            self.assertEqual(rc, 0)
+            self.assertFalse(out_file.exists())
+
+            rc2 = ttt.main(["baseline", str(demo_dir), "--dry-run", "--dest", str(base_file)])
+            self.assertEqual(rc2, 0)
+            self.assertFalse(base_file.exists())
+
+    def test_formats_and_config_and_fail_under(self) -> None:
+        clean_dir = PROJECT_ROOT / "examples" / "mirage-tax" / "clean_module"
+        mirage_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            html_out = tpath / "autopsy.html"
+            sarif_out = tpath / "ttt.sarif"
+            md_out = tpath / "report.md"
+            cfg_file = tpath / "ttt.config.json"
+            cfg_file.write_text(json.dumps({"max_mutants": 25, "timeout": 3.0}), encoding="utf-8")
+
+            rc_html = ttt.main([
+                "scan", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "test_tax.py"),
+                "--config", str(cfg_file),
+                "--format", "html",
+                "--output", str(html_out),
+            ])
+            self.assertEqual(rc_html, 0)
+            html_text = html_out.read_text(encoding="utf-8")
+            self.assertIn("Mutation Autopsy Report", html_text)
+            self.assertIn("SURVIVED", html_text)
+
+            rc_sarif = ttt.main([
+                "scan", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "test_tax.py"),
+                "--format", "sarif",
+                "--output", str(sarif_out),
+            ])
+            self.assertEqual(rc_sarif, 0)
+            sarif_data = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_data["version"], "2.1.0")
+            self.assertGreater(len(sarif_data["runs"][0]["results"]), 0)
+
+            rc_md = ttt.main(["scan", str(clean_dir), "--format", "markdown", "--output", str(md_out)])
+            self.assertEqual(rc_md, 0)
+            self.assertIn("Mutation Kill Score", md_out.read_text(encoding="utf-8"))
+
+            rc_fail = ttt.main([
+                "scan", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "test_tax.py"),
+                "--fail-under", "99",
+                "--quiet",
+            ])
+            self.assertEqual(rc_fail, 1)
+
+    def test_baseline_ratchet_and_verify(self) -> None:
+        mirage_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            base_json = tpath / ".ttt" / "baseline.json"
+            before_json = tpath / "before.json"
+
+            # Save baseline on clean_module (100/100)
+            clean_copy = tpath / "proj"
+            shutil.copytree(mirage_dir / "clean_module", clean_copy)
+            rc_base = ttt.main(["baseline", str(clean_copy), "--dest", str(base_json)])
+            self.assertEqual(rc_base, 0)
+            self.assertTrue(base_json.is_file())
+
+            # Weakening a test causes baseline ratchet to fail (exit 1)
+            (clean_copy / "test_pricing.py").write_text(
+                "import unittest\nfrom pricing import apply_discount\n"
+                "class T(unittest.TestCase):\n    def test_smoke(self):\n        self.assertGreaterEqual(apply_discount(10, False), 0)\n",
+                encoding="utf-8",
+            )
+            rc_ratchet = ttt.main(["scan", str(clean_copy), "--baseline", str(base_json), "--quiet"])
+            self.assertEqual(rc_ratchet, 1)
+
+            # Verify before/after on mirage-tax -> repaired_test_tax.py
+            ttt.main([
+                "scan", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "test_tax.py"),
+                "--format", "json",
+                "--output", str(before_json),
+            ])
+            verify_out = tpath / "verify.json"
+            rc_ver = ttt.main([
+                "verify", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "repaired_test_tax.py"),
+                "--before", str(before_json),
+                "--format", "json",
+                "--output", str(verify_out),
+            ])
+            self.assertEqual(rc_ver, 0)
+            ver_data = json.loads(verify_out.read_text(encoding="utf-8"))
+            self.assertGreater(ver_data["verification"]["score_delta"], 0)
+            self.assertGreater(ver_data["verification"]["newly_killed_count"], 0)
+
+    def test_git_diff_mode(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
+                encoding="utf-8",
+            )
+            (repo / "test_calc.py").write_text(
+                "import unittest\nfrom calc import add, mul\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_both(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "        self.assertEqual(mul(2, 3), 6)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "ttt@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "TTT"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            # Modify only `mul` on line 5
+            (repo / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b + 1\n",
+                encoding="utf-8",
+            )
+            (repo / "test_calc.py").write_text(
+                "import unittest\nfrom calc import add, mul\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_both(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "        self.assertEqual(mul(2, 3), 7)\n",
+                encoding="utf-8",
+            )
+            out_json = repo / "diff.json"
+            rc = ttt.main(["diff", str(repo), "--format", "json", "--output", str(out_json)])
+            self.assertEqual(rc, 0)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(data["diff_mode"])
+            self.assertTrue(all(m["line"] == 5 for m in data["mutants"]))
+
+    def test_install_host_and_doctor_and_suggest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            for host in ("claude", "antigravity", "codex", "cursor"):
+                rc = ttt.main(["install-host", host, "--workspace", str(ws)])
+                self.assertEqual(rc, 0)
+            self.assertTrue((ws / ".claude" / "skills" / "ttt" / "SKILL.md").is_file())
+            self.assertTrue((ws / ".agents" / "skills" / "ttt" / "SKILL.md").is_file())
+            self.assertTrue((ws / ".codex" / "skills" / "ttt" / "SKILL.md").is_file())
+            self.assertTrue((ws / ".cursor" / "skills" / "ttt" / "SKILL.md").is_file())
+
+            doc_json = ws / "doc.json"
+            self.assertEqual(ttt.main(["doctor", "--format", "json", "--output", str(doc_json)]), 0)
+            self.assertTrue(json.loads(doc_json.read_text(encoding="utf-8"))["demo_fixture"]["available"])
+
+            mirage_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+            sug_rc = ttt.main([
+                "suggest", str(mirage_dir / "tax_engine.py"),
+                "--tests", str(mirage_dir / "test_tax.py"),
+                "--max-mutants", "15",
+            ])
+            self.assertEqual(sug_rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

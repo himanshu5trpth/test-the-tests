@@ -1,0 +1,18 @@
+{
+  "target": "src",
+  "tests": "tests",
+  "operators": [
+    "bool_negate",
+    "cmp_boundary",
+    "eq_flip",
+    "arith_swap",
+    "const_perturb",
+    "return_sabotage",
+    "branch_drop",
+    "exception_strip"
+  ],
+  "max_mutants": 60,
+  "timeout": 3.0,
+  "fail_under": 80,
+  "format": "terminal"
+}

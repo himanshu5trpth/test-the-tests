@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test CLI and demo fixture
+        run: |
+          python test-the-tests/scripts/ttt.py --version
+          python test-the-tests/scripts/ttt.py doctor
+          python test-the-tests/scripts/ttt.py demo --format json > /tmp/demo.json
+          python test-the-tests/scripts/ttt.py scan examples/mirage-tax/clean_module --fail-under 100
+          python test-the-tests/scripts/ttt.py scan examples/mirage-tax/tax_engine.py --tests examples/mirage-tax/test_tax.py --format sarif --output /tmp/demo.sarif

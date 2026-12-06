@@ -1,0 +1,20 @@
+{
+  "name": "test-the-tests",
+  "version": "0.1.0",
+  "description": "Zero-dependency Python mutation testing coroner that exposes green test suites hiding weak assertions.",
+  "author": {
+    "name": "Himanshu Tripathi"
+  },
+  "repository": "https://github.com/himanshu5trpth/test-the-tests",
+  "license": "MIT",
+  "keywords": [
+    "ai-agent-skill",
+    "mutation-testing",
+    "test-quality",
+    "python-ast",
+    "sarif",
+    "unittest",
+    "pytest",
+    "ttt"
+  ]
+}

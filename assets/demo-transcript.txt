@@ -1,0 +1,53 @@
+$ ttt --version
+Test the Tests (ttt) 0.1.0
+
+$ ttt demo
+=== Test the Tests (ttt) v0.1.0 — Mutation Autopsy ===
+Target:   C:\Users\himan\PycharmProjects\Here I make my Skills\test-the-tests\test-the-tests\examples\mirage-tax\tax_engine.py
+Tests:    C:\Users\himan\PycharmProjects\Here I make my Skills\test-the-tests\test-the-tests\examples\mirage-tax\test_tax.py (unittest)
+Baseline: PASS (5 test(s) in 133 ms)
+Files:    1 source file(s)
+Score:    68/100  [Weekend at Bernie's]
+Coroner:  Roughly half your suite is propping up a lifeless function and calling it green CI.
+Mutants:  28 total | 19 KILLED | 9 SURVIVED | 0 TIMEOUT | 0 UNKNOWN | 0 INVALID
+
+Surviving Mutants (9 unkilled defect(s)):
+
+[MUT-005] (CRITICAL risk=96) exception_strip — tax_engine.py:9 in `calculate_tax`
+  Mutation: raise ValueError('Income cannot be negative.')  ==>  pass
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-003] (HIGH risk=85) cmp_boundary — tax_engine.py:8 in `calculate_tax`
+  Mutation: income < 0  ==>  income <= 0
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-010] (HIGH risk=85) cmp_boundary — tax_engine.py:12 in `calculate_tax`
+  Mutation: income <= 20000  ==>  income < 20000
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-023] (HIGH risk=85) cmp_boundary — tax_engine.py:15 in `calculate_tax`
+  Mutation: income >= 100000  ==>  income > 100000
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-002] (HIGH risk=80) branch_drop — tax_engine.py:8 in `calculate_tax`
+  Mutation: income < 0  ==>  False
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-022] (HIGH risk=80) branch_drop — tax_engine.py:15 in `calculate_tax`
+  Mutation: income >= 100000  ==>  False
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-025] (HIGH risk=78) arith_swap — tax_engine.py:16 in `calculate_tax`
+  Mutation: tax + 500.0  ==>  (tax - 500.0)
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-024] (MEDIUM risk=65) const_perturb — tax_engine.py:15 in `calculate_tax`
+  Mutation: 100000  ==>  100001
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+[MUT-026] (MEDIUM risk=65) const_perturb — tax_engine.py:16 in `calculate_tax`
+  Mutation: 500.0  ==>  550.01
+  Why alive: All 5 executed test(s) still passed with mutated logic.
+
+$ ttt scan examples/mirage-tax --format html --output autopsy.html
+Wrote report to autopsy.html

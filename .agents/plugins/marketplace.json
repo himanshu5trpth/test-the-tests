@@ -1,0 +1,13 @@
+{
+  "name": "test-the-tests-marketplace",
+  "owner": {
+    "name": "Himanshu Tripathi"
+  },
+  "plugins": [
+    {
+      "name": "test-the-tests",
+      "source": "./",
+      "description": "Zero-dependency Python mutation testing coroner that exposes green test suites hiding weak assertions."
+    }
+  ]
+}
