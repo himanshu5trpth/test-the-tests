@@ -162,6 +162,7 @@ Supported options:
 - `--verbose`: Print mutant diffs, coroner notes, and suggested assertions.
 - `--quiet`: Print only the single-line Kill Score summary.
 - `--dry-run`: Preview generated mutants, baseline paths, or host installs without executing tests or writing files.
+- `--skip-uncovered`: Run a single stdlib `trace` pass during baseline tests (`scan` / `diff`) and mark uncovered-line mutants as `SURVIVED (uncovered line)` without spawning mutant subprocesses.
 - `--help` / `--version`: Show CLI help or print `Test the Tests (ttt) 0.1.0`.
 
 ## Testing

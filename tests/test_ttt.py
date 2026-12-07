@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = TESTS_DIR.parent
@@ -27,6 +28,7 @@ for cand in CANDIDATE_SRC_DIRS:
         break
 
 import ttt  # noqa: E402
+from engine import runner as engine_runner  # noqa: E402
 from engine.models import DEFAULT_OPERATORS  # noqa: E402
 from engine.mutator import generate_mutants  # noqa: E402
 from engine.runner import run_mutation_scan  # noqa: E402
@@ -328,6 +330,153 @@ class TestCliOptionsAndSubcommands(unittest.TestCase):
                 "--max-mutants", "15",
             ])
             self.assertEqual(sug_rc, 0)
+
+    def test_skip_uncovered_cuts_subprocesses_and_prioritizes_covered(self) -> None:
+        src = '''
+def covered_fn(x: int) -> int:
+    if x > 0:
+        return x + 1
+    return 0
+
+def uncovered_fn(y: int) -> int:
+    if y > 10:
+        return y * 2
+    return y - 1
+'''
+        test_src = '''
+import unittest
+from mod import covered_fn
+
+class TestMod(unittest.TestCase):
+    def test_covered(self):
+        self.assertEqual(covered_fn(5), 6)
+        self.assertEqual(covered_fn(0), 0)
+        self.assertEqual(covered_fn(-2), 0)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mod.py").write_text(src, encoding="utf-8")
+            (root / "test_mod.py").write_text(test_src, encoding="utf-8")
+
+            orig_run = engine_runner._run_subprocess
+            full_calls = 0
+            skipped_calls = 0
+
+            def count_full(*args, **kwargs):
+                nonlocal full_calls
+                full_calls += 1
+                return orig_run(*args, **kwargs)
+
+            def count_skipped(*args, **kwargs):
+                nonlocal skipped_calls
+                skipped_calls += 1
+                return orig_run(*args, **kwargs)
+
+            with mock.patch.object(engine_runner, "_run_subprocess", side_effect=count_full):
+                full_report = run_mutation_scan(
+                    root / "mod.py",
+                    tests=str(root / "test_mod.py"),
+                    max_mutants=60,
+                    save_snapshot=False,
+                )
+
+            with mock.patch.object(engine_runner, "_run_subprocess", side_effect=count_skipped):
+                cov_report = run_mutation_scan(
+                    root / "mod.py",
+                    tests=str(root / "test_mod.py"),
+                    max_mutants=60,
+                    save_snapshot=False,
+                    skip_uncovered=True,
+                )
+
+            self.assertTrue(cov_report.baseline.passed)
+            self.assertLess(skipped_calls, full_calls)
+
+            uncovered_muts = [m for m in cov_report.mutants if m.function == "uncovered_fn"]
+            covered_muts = [m for m in cov_report.mutants if m.function == "covered_fn"]
+            self.assertGreater(len(uncovered_muts), 0)
+            self.assertGreater(len(covered_muts), 0)
+            for m in uncovered_muts:
+                self.assertEqual(m.status, "SURVIVED")
+                self.assertIn("SURVIVED (uncovered line)", m.reason)
+                self.assertEqual(m.duration_ms, 0.0)
+
+            self.assertTrue(any(m.status == "KILLED" for m in covered_muts))
+            self.assertEqual(skipped_calls, 1 + len(covered_muts))
+
+            # Covered mutants must be scheduled ahead of uncovered mutants.
+            first_uncovered_idx = next(
+                i for i, m in enumerate(cov_report.mutants) if "SURVIVED (uncovered line)" in m.reason
+            )
+            last_covered_idx = max(
+                i for i, m in enumerate(cov_report.mutants) if "SURVIVED (uncovered line)" not in m.reason
+            )
+            self.assertLess(last_covered_idx, first_uncovered_idx)
+            self.assertTrue(any("uncovered lines" in note for note in cov_report.notes))
+
+    def test_cli_skip_uncovered_on_scan_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mod.py").write_text(
+                "def hit(a):\n    return a + 1\n\ndef miss(b):\n    return b * 2\n",
+                encoding="utf-8",
+            )
+            (root / "test_mod.py").write_text(
+                "import unittest\nfrom mod import hit\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_hit(self):\n"
+                "        self.assertEqual(hit(2), 3)\n",
+                encoding="utf-8",
+            )
+            scan_out = root / "scan.json"
+            rc = ttt.main([
+                "scan", str(root / "mod.py"),
+                "--tests", str(root / "test_mod.py"),
+                "--skip-uncovered",
+                "--format", "json",
+                "--output", str(scan_out),
+            ])
+            self.assertEqual(rc, 0)
+            scan_data = json.loads(scan_out.read_text(encoding="utf-8"))
+            miss_muts = [m for m in scan_data["mutants"] if m["function"] == "miss"]
+            self.assertGreater(len(miss_muts), 0)
+            self.assertTrue(all("SURVIVED (uncovered line)" in m["reason"] for m in miss_muts))
+
+            if not shutil.which("git"):
+                return
+            subprocess.run(["git", "init"], cwd=str(root), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "ttt@example.com"], cwd=str(root), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "TTT"], cwd=str(root), capture_output=True, check=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), capture_output=True, check=True)
+
+            (root / "mod.py").write_text(
+                "def hit(a):\n    return a + 2\n\ndef miss(b):\n    return b * 3\n",
+                encoding="utf-8",
+            )
+            (root / "test_mod.py").write_text(
+                "import unittest\nfrom mod import hit\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_hit(self):\n"
+                "        self.assertEqual(hit(2), 4)\n",
+                encoding="utf-8",
+            )
+            diff_out = root / "diff.json"
+            rc_diff = ttt.main([
+                "diff", str(root),
+                "--skip-uncovered",
+                "--format", "json",
+                "--output", str(diff_out),
+            ])
+            self.assertEqual(rc_diff, 0)
+            diff_data = json.loads(diff_out.read_text(encoding="utf-8"))
+            self.assertTrue(diff_data["diff_mode"])
+            diff_miss = [m for m in diff_data["mutants"] if m["function"] == "miss"]
+            diff_hit = [m for m in diff_data["mutants"] if m["function"] == "hit"]
+            self.assertGreater(len(diff_miss), 0)
+            self.assertGreater(len(diff_hit), 0)
+            self.assertTrue(all("SURVIVED (uncovered line)" in m["reason"] for m in diff_miss))
+            self.assertTrue(any(m["status"] == "KILLED" for m in diff_hit))
 
 
 if __name__ == "__main__":

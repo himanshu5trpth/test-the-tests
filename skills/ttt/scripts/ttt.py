@@ -138,9 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scan = sub.add_parser("scan", parents=[sub_common], help="Mutate source in a temp copy and score your tests.")
     p_scan.add_argument("target_pos", nargs="?", default=None, help="Target file or directory (default: .).")
+    p_scan.add_argument("--skip-uncovered", action="store_true", default=False, help="Run a baseline trace pass and mark uncovered-line mutants as SURVIVED without spawning subprocesses.")
 
     p_diff = sub.add_parser("diff", parents=[sub_common], help="Mutate only lines changed in `git diff`.")
     p_diff.add_argument("target_pos", nargs="?", default=None, help="Git repository directory (default: .).")
+    p_diff.add_argument("--skip-uncovered", action="store_true", default=False, help="Run a baseline trace pass and mark uncovered-line mutants as SURVIVED without spawning subprocesses.")
 
     p_sug = sub.add_parser("suggest", parents=[sub_common], help="Rank surviving mutants and draft test assertions.")
     p_sug.add_argument("target_pos", nargs="?", default=None, help="Target file or directory (default: .).")
@@ -290,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
 
         _log(VERBOSE_QUIPS["mutate"], verbose)
         diff_only = args.command == "diff"
+        skip_uncovered = (args.command in {"scan", "diff"}) and bool(
+            getattr(args, "skip_uncovered", False) or cfg.get("skip_uncovered", False)
+        )
         report = run_mutation_scan(
             target,
             tests=tests_arg,
@@ -299,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline_path=baseline_file,
             diff_only=diff_only,
             dry_run=dry_run,
+            skip_uncovered=skip_uncovered,
         )
 
         if args.command == "baseline":
