@@ -306,6 +306,59 @@ def _clear_pycache_for(file_path: Path) -> None:
         shutil.rmtree(pycache, ignore_errors=True)
 
 
+_TRACE_BASELINE_DRIVER = """
+import json, os, sys, trace
+from pathlib import Path
+
+runner, sandbox_root, sandbox_tests, targets_json, out_json = sys.argv[1:6]
+target_map = json.loads(Path(targets_json).read_text(encoding="utf-8"))
+norm_to_rel = {os.path.normcase(os.path.realpath(p)): rel for rel, p in target_map.items()}
+
+def _run():
+    if runner == "pytest":
+        import pytest
+        return int(pytest.main(["-q", sandbox_tests]))
+    import unittest
+    tests_p = Path(sandbox_tests)
+    if tests_p.is_file():
+        suite = unittest.defaultTestLoader.discover(
+            str(tests_p.parent), pattern=tests_p.name, top_level_dir=sandbox_root
+        )
+    else:
+        suite = unittest.defaultTestLoader.discover(sandbox_tests, top_level_dir=sandbox_root)
+    res = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+tracer = trace.Trace(count=1, trace=0)
+rc = 1
+try:
+    rc = tracer.runfunc(_run)
+finally:
+    covered = {rel: set() for rel in target_map}
+    for (fname, lineno), count in tracer.results().counts.items():
+        if count > 0:
+            rel = norm_to_rel.get(os.path.normcase(os.path.realpath(fname)))
+            if rel is not None:
+                covered[rel].add(int(lineno))
+    Path(out_json).write_text(
+        json.dumps({rel: sorted(lines) for rel, lines in covered.items()}),
+        encoding="utf-8",
+    )
+raise SystemExit(rc)
+""".strip()
+
+
+def _is_candidate_covered(
+    cand: CandidateMutant,
+    covered_lines: dict[str, set[int]] | None,
+) -> bool:
+    """Return True if baseline coverage data is unavailable or includes ``cand.line``."""
+    if covered_lines is None:
+        return True
+    lines = covered_lines.get(cand.rel_path)
+    return lines is not None and cand.line in lines
+
+
 def _snapshot_cache_path(target_resolved: Path) -> Path:
     digest = hashlib.sha256(str(target_resolved).encode("utf-8")).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / "ttt_snapshots" / f"{digest}.json"
@@ -339,6 +392,7 @@ def run_mutation_scan(
     dry_run: bool = False,
     preferred_runner: str | None = None,
     save_snapshot: bool = True,
+    skip_uncovered: bool = False,
 ) -> ScanReport:
     """Run baseline tests and AST mutation testing inside an isolated temporary copy."""
     target_path = Path(target).resolve()
@@ -448,13 +502,50 @@ def run_mutation_scan(
             if cand_dir not in extra_pp:
                 extra_pp.append(cand_dir)
 
-        base_cmd = _build_test_command(runner, sandbox_root, sandbox_tests)
-        rc, out, err, base_ms, timed_out = _run_subprocess(
-            base_cmd,
-            cwd=sandbox_root,
-            timeout=max(timeout * 4.0, 10.0),
-            extra_pythonpath=extra_pp,
-        )
+        covered_lines: dict[str, set[int]] | None = None
+        if skip_uncovered:
+            target_map: dict[str, str] = {}
+            resolved_root = project_root.resolve()
+            for tf in target_files:
+                resolved_tf = tf.resolve()
+                try:
+                    rel_tf = resolved_tf.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    rel_tf = tf.name
+                target_map[rel_tf] = str(sandbox_root / resolved_tf.relative_to(resolved_root))
+            targets_json = Path(tmp) / "trace_targets.json"
+            trace_out = Path(tmp) / "trace_cov.json"
+            targets_json.write_text(json.dumps(target_map), encoding="utf-8")
+            base_cmd = [
+                sys.executable,
+                "-c",
+                _TRACE_BASELINE_DRIVER,
+                runner,
+                str(sandbox_root),
+                str(sandbox_tests),
+                str(targets_json),
+                str(trace_out),
+            ]
+            rc, out, err, base_ms, timed_out = _run_subprocess(
+                base_cmd,
+                cwd=sandbox_root,
+                timeout=max(timeout * 4.0, 10.0),
+                extra_pythonpath=extra_pp,
+            )
+            if trace_out.is_file():
+                try:
+                    raw_cov = json.loads(trace_out.read_text(encoding="utf-8"))
+                    covered_lines = {k: set(v) for k, v in raw_cov.items()}
+                except Exception:
+                    covered_lines = None
+        else:
+            base_cmd = _build_test_command(runner, sandbox_root, sandbox_tests)
+            rc, out, err, base_ms, timed_out = _run_subprocess(
+                base_cmd,
+                cwd=sandbox_root,
+                timeout=max(timeout * 4.0, 10.0),
+                extra_pythonpath=extra_pp,
+            )
         tests_run = _parse_test_count(runner, out, err)
         base_passed = (rc == 0) and not timed_out and tests_run > 0
         base_err = ""
@@ -494,6 +585,13 @@ def run_mutation_scan(
                 notes=[baseline.error],
             )
 
+        if covered_lines is not None:
+            candidates = sorted(
+                candidates,
+                key=lambda c: 0 if _is_candidate_covered(c, covered_lines) else 1,
+            )
+
+        skipped_uncovered = 0
         for idx, cand in enumerate(candidates, start=1):
             mid = f"MUT-{idx:03d}"
             fn_short = cand.function.split(".")[-1]
@@ -521,6 +619,36 @@ def run_mutation_scan(
                         diff=cand.diff,
                         status="INVALID",
                         reason=cand.compile_error,
+                        matched_tests=mapped_names,
+                    )
+                )
+                continue
+
+            if not _is_candidate_covered(cand, covered_lines):
+                if cand.equivalent_hint:
+                    status = "UNKNOWN"
+                    reason = cand.equivalent_hint
+                else:
+                    status = "SURVIVED"
+                    reason = (
+                        f"SURVIVED (uncovered line): line {cand.line} had zero test execution "
+                        "during baseline trace."
+                    )
+                    skipped_uncovered += 1
+                mutants.append(
+                    Mutant(
+                        id=mid,
+                        file=cand.rel_path,
+                        function=cand.function,
+                        line=cand.line,
+                        col=cand.col,
+                        operator=cand.operator,
+                        original=cand.original,
+                        mutated=cand.mutated,
+                        diff=cand.diff,
+                        status=status,
+                        reason=reason,
+                        duration_ms=0.0,
                         matched_tests=mapped_names,
                     )
                 )
@@ -573,6 +701,11 @@ def run_mutation_scan(
                     matched_tests=mapped_names,
                 )
             )
+
+    if skipped_uncovered > 0:
+        notes.append(
+            f"Coverage trace skipped {skipped_uncovered} mutant(s) on uncovered lines (0 subprocesses spawned)."
+        )
 
     enrich_survivors(mutants, runner=runner, arg_lookup=arg_lookup)
 
