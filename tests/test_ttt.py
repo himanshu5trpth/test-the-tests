@@ -42,26 +42,88 @@ def _sha256_tree(root: Path) -> dict[str, str]:
 
 
 class TestMutatorOperators(unittest.TestCase):
-    def test_all_eight_operators_generate_mutants(self) -> None:
+    def test_all_default_operators_generate_mutants(self) -> None:
         sample = '''
-def check(a: int, b: int, flag: bool, items: list[int]) -> int:
+def check(a: int, b: int, flag: bool = True, items: list[int] | None = None) -> int:
+    data = items[1:] if items else []
     if not flag and a < 10:
         raise ValueError("bad")
-    if a == b or a in items:
+    if a == b or a in data:
         try:
             x = a + 1
         except RuntimeError:
             x = 0
         return x
     return a * 2
+
+async def fetch_first(coro) -> int:
+    return await coro()
 '''
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "sample.py"
             p.write_text(sample, encoding="utf-8")
-            muts = generate_mutants([p], root_dir=Path(tmp), max_mutants=100)
+            muts = generate_mutants([p], root_dir=Path(tmp), max_mutants=200)
             ops = {m.operator for m in muts}
             for expected in DEFAULT_OPERATORS:
                 self.assertIn(expected, ops, f"Missing operator {expected}")
+            for m in muts:
+                self.assertEqual(m.compile_error, "", f"Mutant failed compile(): {m.operator} {m.original}->{m.mutated}")
+
+    def test_await_slice_and_default_arg_mutants_generate_and_are_killed(self) -> None:
+        src = '''
+async def _double(n: int) -> int:
+    return n * 2
+
+async def load_tail(items: list[int], include_extra: bool = True) -> list[int]:
+    tail = items[1:]
+    if include_extra:
+        tail = tail + [await _double(items[0])]
+    return tail
+'''
+        test_src = '''
+import asyncio
+import unittest
+from sample_async import load_tail
+
+class TestSampleAsync(unittest.TestCase):
+    def test_load_tail_defaults_and_slicing(self) -> None:
+        self.assertEqual(asyncio.run(load_tail([3, 4, 5])), [4, 5, 6])
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_path = root / "sample_async.py"
+            test_path = root / "test_sample_async.py"
+            src_path.write_text(src, encoding="utf-8")
+            test_path.write_text(test_src, encoding="utf-8")
+
+            muts = generate_mutants(
+                [src_path],
+                root_dir=root,
+                operators=("await_strip", "slice_boundary", "default_arg_flip"),
+                max_mutants=50,
+            )
+            by_op = {m.operator: m for m in muts}
+            self.assertEqual(set(by_op), {"await_strip", "slice_boundary", "default_arg_flip"})
+            self.assertEqual(by_op["slice_boundary"].original, "1")
+            self.assertEqual(by_op["slice_boundary"].mutated, "0")
+            self.assertEqual(by_op["default_arg_flip"].original, "True")
+            self.assertEqual(by_op["default_arg_flip"].mutated, "False")
+            self.assertIn("await ", by_op["await_strip"].original)
+            self.assertNotIn("await ", by_op["await_strip"].mutated)
+            for m in muts:
+                self.assertEqual(m.compile_error, "")
+
+            report = run_mutation_scan(
+                src_path,
+                tests=str(test_path),
+                operators=["await_strip", "slice_boundary", "default_arg_flip"],
+                max_mutants=50,
+                timeout=3.0,
+                save_snapshot=False,
+            )
+            self.assertTrue(report.baseline.passed)
+            self.assertEqual(report.counts["SURVIVED"], 0)
+            self.assertGreaterEqual(report.counts["KILLED"], 3)
 
 
 class TestMutationRunnerAndFixtures(unittest.TestCase):
