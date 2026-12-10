@@ -541,5 +541,35 @@ class TestMod(unittest.TestCase):
             self.assertTrue(any(m["status"] == "KILLED" for m in diff_hit))
 
 
+class TestSkillCopyParity(unittest.TestCase):
+    def test_all_three_skill_copies_are_identical(self) -> None:
+        copies = (
+            PROJECT_ROOT / "test-the-tests",
+            PROJECT_ROOT / "skills" / "ttt",
+            PROJECT_ROOT / "skills" / "test-the-tests",
+        )
+        for copy_dir in copies:
+            self.assertTrue(copy_dir.is_dir(), f"Missing skill copy: {copy_dir}")
+
+        def snapshot(root: Path) -> dict[str, str]:
+            files: dict[str, str] = {}
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                if "__pycache__" in path.parts or path.suffix == ".pyc":
+                    continue
+                files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+            return files
+
+        baseline = snapshot(copies[0])
+        self.assertGreater(len(baseline), 0)
+        for other in copies[1:]:
+            self.assertEqual(
+                snapshot(other),
+                baseline,
+                f"Skill copy {other.relative_to(PROJECT_ROOT).as_posix()} diverged from test-the-tests/",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
