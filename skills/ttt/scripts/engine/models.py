@@ -19,6 +19,9 @@ DEFAULT_OPERATORS: tuple[str, ...] = (
     "return_sabotage",
     "branch_drop",
     "exception_strip",
+    "await_strip",
+    "slice_boundary",
+    "default_arg_flip",
 )
 
 MUTANT_STATUSES: tuple[str, ...] = (

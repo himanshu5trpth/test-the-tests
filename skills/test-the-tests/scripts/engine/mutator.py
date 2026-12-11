@@ -314,6 +314,41 @@ class _Collector(ast.NodeVisitor):
         super().generic_visit(node)
         self.ancestors.pop()
 
+    def _mutate_defaults(self, args: ast.arguments) -> None:
+        if "default_arg_flip" not in self.operators:
+            return
+        defaults: list[ast.expr] = list(args.defaults) + [d for d in args.kw_defaults if d is not None]
+        for default in defaults:
+            if isinstance(default, ast.Constant):
+                val = default.value
+                orig = repr(val)
+                if val is None:
+                    mut = "0"
+                elif isinstance(val, bool):
+                    mut = repr(not val)
+                elif isinstance(val, int):
+                    mut = repr(1 if val == 0 else (0 if val == 1 else val + 1))
+                elif isinstance(val, float):
+                    mut_val = round(val + 0.05, 4) if val == 0.0 else round(val * 1.1 + 0.01, 4)
+                    mut = repr(mut_val if mut_val != val else val + 1.0)
+                elif isinstance(val, str):
+                    mut = repr("" if val else "__ttt__")
+                else:
+                    continue
+                self._emit(node=default, operator="default_arg_flip", orig_text=orig, mut_text=mut)
+            elif isinstance(default, ast.List):
+                orig = ast.unparse(default)
+                mut = "[None]" if not default.elts else "[]"
+                self._emit(node=default, operator="default_arg_flip", orig_text=orig, mut_text=mut)
+            elif isinstance(default, ast.Dict):
+                orig = ast.unparse(default)
+                mut = '{"__ttt__": 1}' if not default.keys else "{}"
+                self._emit(node=default, operator="default_arg_flip", orig_text=orig, mut_text=mut)
+            elif isinstance(default, ast.Tuple):
+                orig = ast.unparse(default)
+                mut = "(None,)" if not default.elts else "()"
+                self._emit(node=default, operator="default_arg_flip", orig_text=orig, mut_text=mut)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         args = [a.arg for a in node.args.args if a.arg not in {"self", "cls"}]
         prefix = f"{self.func_stack[-1][0]}." if self.func_stack else ""
@@ -321,6 +356,7 @@ class _Collector(ast.NodeVisitor):
         if self.ancestors and isinstance(self.ancestors[-1], ast.ClassDef):
             prefix = f"{self.ancestors[-1].name}."
         self.func_stack.append((f"{prefix}{node.name}", args, _find_unused_locals(node)))
+        self._mutate_defaults(node.args)
         self.generic_visit(node)
         self.func_stack.pop()
 
@@ -328,8 +364,41 @@ class _Collector(ast.NodeVisitor):
         args = [a.arg for a in node.args.args if a.arg not in {"self", "cls"}]
         prefix = f"{self.ancestors[-1].name}." if self.ancestors and isinstance(self.ancestors[-1], ast.ClassDef) else ""
         self.func_stack.append((f"{prefix}{node.name}", args, _find_unused_locals(node)))
+        self._mutate_defaults(node.args)
         self.generic_visit(node)
         self.func_stack.pop()
+
+    def visit_Await(self, node: ast.Await) -> None:
+        orig = ast.unparse(node)
+        mut = ast.unparse(node.value)
+        self._emit(node=node, operator="await_strip", orig_text=orig, mut_text=mut)
+        self.generic_visit(node)
+
+    def visit_Slice(self, node: ast.Slice) -> None:
+        def _int_val(expr: ast.expr | None) -> int | None:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+                return expr.value
+            if (
+                isinstance(expr, ast.UnaryOp)
+                and isinstance(expr.op, ast.USub)
+                and isinstance(expr.operand, ast.Constant)
+                and isinstance(expr.operand.value, int)
+                and not isinstance(expr.operand.value, bool)
+            ):
+                return -expr.operand.value
+            return None
+
+        lower_val = _int_val(node.lower)
+        upper_val = _int_val(node.upper)
+        if lower_val is not None:
+            new_lower = lower_val - 1 if lower_val > 0 else lower_val + 1
+            orig = ast.unparse(node.lower)
+            self._emit(node=node.lower, operator="slice_boundary", orig_text=orig, mut_text=repr(new_lower))
+        if upper_val is not None:
+            new_upper = upper_val - 1 if upper_val > 0 else upper_val + 1
+            orig = ast.unparse(node.upper)
+            self._emit(node=node.upper, operator="slice_boundary", orig_text=orig, mut_text=repr(new_upper))
+        self.generic_visit(node)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         orig = ast.unparse(node)
@@ -399,11 +468,15 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Constant(self, node: ast.Constant) -> None:
         val = node.value
-        # Skip subscript keys, type annotations, and dict keys where mutation creates noisy crashes
+        # Skip subscript keys, slice bounds, default args, type annotations, and dict keys
+        # handled by dedicated operators or where mutation creates noisy crashes.
         parent = self.ancestors[-1] if self.ancestors else None
+        if isinstance(parent, (ast.Slice, ast.arguments)):
+            return
         if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.USub):
-            # Let negative numbers mutate positively via UnaryOp or value
-            pass
+            grandparent = self.ancestors[-2] if len(self.ancestors) >= 2 else None
+            if isinstance(grandparent, ast.Slice):
+                return
         if isinstance(val, bool):
             orig = repr(val)
             mut = repr(not val)
