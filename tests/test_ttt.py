@@ -44,6 +44,10 @@ def _sha256_tree(root: Path) -> dict[str, str]:
 class TestMutatorOperators(unittest.TestCase):
     def test_all_default_operators_generate_mutants(self) -> None:
         sample = '''
+def _noop(fn):
+    return fn
+
+@_noop
 def check(a: int, b: int, flag: bool = True, items: list[int] | None = None) -> int:
     data = items[1:] if items else []
     if not flag and a < 10:
@@ -124,6 +128,68 @@ class TestSampleAsync(unittest.TestCase):
             self.assertTrue(report.baseline.passed)
             self.assertEqual(report.counts["SURVIVED"], 0)
             self.assertGreaterEqual(report.counts["KILLED"], 3)
+
+    def test_decorator_strip_generates_valid_mutants_and_is_killed(self) -> None:
+        src = '''
+def double_result(fn):
+    def wrapped(*args, **kwargs):
+        return fn(*args, **kwargs) * 2
+    return wrapped
+
+def mark_ready(cls):
+    cls.ready = True
+    return cls
+
+@mark_ready
+class Service:
+    @staticmethod
+    def ping() -> str:
+        return "ok"
+
+@double_result
+def compute(n: int) -> int:
+    return n + 1
+'''
+        test_src = '''
+import unittest
+from sample_dec import Service, compute
+
+class TestSampleDec(unittest.TestCase):
+    def test_decorators_take_effect(self) -> None:
+        self.assertTrue(getattr(Service, "ready", False))
+        self.assertEqual(Service().ping(), "ok")
+        self.assertEqual(compute(3), 8)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_path = root / "sample_dec.py"
+            test_path = root / "test_sample_dec.py"
+            src_path.write_text(src, encoding="utf-8")
+            test_path.write_text(test_src, encoding="utf-8")
+
+            muts = generate_mutants(
+                [src_path],
+                root_dir=root,
+                operators=("decorator_strip",),
+                max_mutants=20,
+            )
+            originals = {m.original for m in muts}
+            self.assertEqual(originals, {"@mark_ready", "@staticmethod", "@double_result"})
+            for m in muts:
+                self.assertEqual(m.mutated, "")
+                self.assertEqual(m.compile_error, "")
+
+            report = run_mutation_scan(
+                src_path,
+                tests=str(test_path),
+                operators=["decorator_strip"],
+                max_mutants=20,
+                timeout=3.0,
+                save_snapshot=False,
+            )
+            self.assertTrue(report.baseline.passed)
+            self.assertEqual(report.counts["SURVIVED"], 0)
+            self.assertEqual(report.counts["KILLED"], 3)
 
 
 class TestMutationRunnerAndFixtures(unittest.TestCase):

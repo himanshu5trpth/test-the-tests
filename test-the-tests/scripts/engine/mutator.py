@@ -250,6 +250,7 @@ class _Collector(ast.NodeVisitor):
         orig_text: str,
         mut_text: str,
         span_node: ast.AST | None = None,
+        span_override: tuple[int, int] | None = None,
         fallback_ast_mutator=None,
     ) -> None:
         if operator not in self.operators:
@@ -263,7 +264,7 @@ class _Collector(ast.NodeVisitor):
         self.seen.add(key)
 
         target_span_node = span_node or node
-        span = _node_span(self.source, self.line_offsets, target_span_node)
+        span = span_override if span_override is not None else _node_span(self.source, self.line_offsets, target_span_node)
         mutated_source = ""
         if span is not None:
             s, e = span
@@ -349,6 +350,31 @@ class _Collector(ast.NodeVisitor):
                 mut = "(None,)" if not default.elts else "()"
                 self._emit(node=default, operator="default_arg_flip", orig_text=orig, mut_text=mut)
 
+    def _mutate_decorators(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+        if "decorator_strip" not in self.operators:
+            return
+        for dec in node.decorator_list:
+            start_line = getattr(dec, "lineno", None)
+            end_line = getattr(dec, "end_lineno", start_line)
+            if start_line is None or end_line is None:
+                continue
+            if start_line - 1 >= len(self.line_offsets) or end_line >= len(self.line_offsets):
+                continue
+            line_start = self.line_offsets[start_line - 1]
+            line_end = self.line_offsets[end_line]
+            orig = f"@{ast.unparse(dec)}"
+            self._emit(
+                node=dec,
+                operator="decorator_strip",
+                orig_text=orig,
+                mut_text="",
+                span_override=(line_start, line_end),
+            )
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._mutate_decorators(node)
+        self.generic_visit(node)
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         args = [a.arg for a in node.args.args if a.arg not in {"self", "cls"}]
         prefix = f"{self.func_stack[-1][0]}." if self.func_stack else ""
@@ -356,6 +382,7 @@ class _Collector(ast.NodeVisitor):
         if self.ancestors and isinstance(self.ancestors[-1], ast.ClassDef):
             prefix = f"{self.ancestors[-1].name}."
         self.func_stack.append((f"{prefix}{node.name}", args, _find_unused_locals(node)))
+        self._mutate_decorators(node)
         self._mutate_defaults(node.args)
         self.generic_visit(node)
         self.func_stack.pop()
@@ -364,6 +391,7 @@ class _Collector(ast.NodeVisitor):
         args = [a.arg for a in node.args.args if a.arg not in {"self", "cls"}]
         prefix = f"{self.ancestors[-1].name}." if self.ancestors and isinstance(self.ancestors[-1], ast.ClassDef) else ""
         self.func_stack.append((f"{prefix}{node.name}", args, _find_unused_locals(node)))
+        self._mutate_decorators(node)
         self._mutate_defaults(node.args)
         self.generic_visit(node)
         self.func_stack.pop()
