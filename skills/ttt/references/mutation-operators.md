@@ -1,6 +1,6 @@
 # Mutation Operators Reference
 
-Test the Tests (`ttt`) applies eleven AST mutation operator families inside an isolated temporary copy of your code. Never mutate user source files in place.
+Test the Tests (`ttt`) applies twelve AST mutation operator families inside an isolated temporary copy of your code. Never mutate user source files in place.
 
 | Operator | What it changes | Bug class caught |
 | --- | --- | --- |
@@ -15,6 +15,7 @@ Test the Tests (`ttt`) applies eleven AST mutation operator families inside an i
 | `await_strip` | `await expr` -> `expr` | Async helpers whose coroutines are never awaited or asserted in tests |
 | `slice_boundary` | `items[1:]` -> `items[0:]`, `items[:n]` -> `items[:n-1]` | Off-by-one slice bounds in windowing, pagination, or prefix/suffix parsing |
 | `default_arg_flip` | Default argument literals/containers flipped (`True` <-> `False`, `None` -> `0`, `0` -> `1`, `"x"` -> `""`, `[]` -> `[None]`) | Callers relying on untested default parameter values |
+| `decorator_strip` | Removes a decorator from functions, async functions, and classes (`@dec` -> removed) | Untested auth guards, caching, `@staticmethod`/`@property`, and wrapper decorators |
 
 ## Selecting Specific Operators
 

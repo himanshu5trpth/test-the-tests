@@ -22,6 +22,7 @@ DEFAULT_OPERATORS: tuple[str, ...] = (
     "await_strip",
     "slice_boundary",
     "default_arg_flip",
+    "decorator_strip",
 )
 
 MUTANT_STATUSES: tuple[str, ...] = (
