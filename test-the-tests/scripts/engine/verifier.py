@@ -18,6 +18,7 @@ def verify_repairs(
     operators: Iterable[str] | None = None,
     max_mutants: int = 80,
     timeout: float = 3.0,
+    jobs: int = 1,
 ) -> tuple[ScanReport, dict[str, Any]]:
     """Rerun mutation scan after test edits and compute before/after kill delta."""
     target_path = Path(target).resolve()
@@ -48,6 +49,7 @@ def verify_repairs(
         max_mutants=max_mutants,
         timeout=timeout,
         save_snapshot=True,
+        jobs=jobs,
     )
 
     if not before_data:

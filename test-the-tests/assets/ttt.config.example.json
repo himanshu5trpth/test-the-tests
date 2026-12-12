@@ -13,6 +13,7 @@
   ],
   "max_mutants": 60,
   "timeout": 3.0,
+  "jobs": 1,
   "fail_under": 80,
   "format": "terminal"
 }

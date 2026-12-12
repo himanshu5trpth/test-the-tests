@@ -606,6 +606,90 @@ class TestMod(unittest.TestCase):
             self.assertTrue(all("SURVIVED (uncovered line)" in m["reason"] for m in diff_miss))
             self.assertTrue(any(m["status"] == "KILLED" for m in diff_hit))
 
+    def test_parallel_jobs_matches_sequential_results_and_uses_isolated_sandboxes(self) -> None:
+        demo_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        seq = run_mutation_scan(
+            demo_dir / "tax_engine.py",
+            tests=str(demo_dir / "test_tax.py"),
+            max_mutants=20,
+            timeout=3.0,
+            save_snapshot=False,
+            jobs=1,
+        )
+
+        orig_run = engine_runner._run_subprocess
+        observed_cwds: set[Path] = set()
+
+        def track_cwds(*args, **kwargs):
+            cwd = kwargs.get("cwd")
+            if cwd is not None:
+                observed_cwds.add(Path(cwd))
+            return orig_run(*args, **kwargs)
+
+        with mock.patch.object(engine_runner, "_run_subprocess", side_effect=track_cwds):
+            par = run_mutation_scan(
+                demo_dir / "tax_engine.py",
+                tests=str(demo_dir / "test_tax.py"),
+                max_mutants=20,
+                timeout=3.0,
+                save_snapshot=False,
+                jobs=2,
+            )
+
+        self.assertTrue(seq.baseline.passed)
+        self.assertTrue(par.baseline.passed)
+        self.assertEqual(par.kill_score, seq.kill_score)
+        self.assertEqual(par.counts, seq.counts)
+        self.assertEqual(
+            [(m.id, m.fingerprint(), m.status) for m in par.mutants],
+            [(m.id, m.fingerprint(), m.status) for m in seq.mutants],
+        )
+        self.assertGreaterEqual(len(observed_cwds), 2, "Expected isolated temp sandbox directories per worker")
+
+        with self.assertRaises(ValueError):
+            run_mutation_scan(
+                demo_dir / "tax_engine.py",
+                tests=str(demo_dir / "test_tax.py"),
+                save_snapshot=False,
+                jobs=0,
+            )
+
+    def test_cli_jobs_flag_preserves_deterministic_json_and_sarif(self) -> None:
+        demo_dir = PROJECT_ROOT / "examples" / "mirage-tax"
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            json_1 = tpath / "j1.json"
+            json_2 = tpath / "j2.json"
+            sarif_1 = tpath / "j1.sarif"
+            sarif_2 = tpath / "j2.sarif"
+
+            common = [
+                "scan",
+                str(demo_dir / "tax_engine.py"),
+                "--tests",
+                str(demo_dir / "test_tax.py"),
+                "--max-mutants",
+                "16",
+            ]
+            self.assertEqual(ttt.main([*common, "--jobs", "1", "--format", "json", "--output", str(json_1)]), 0)
+            self.assertEqual(ttt.main([*common, "--jobs", "2", "--format", "json", "--output", str(json_2)]), 0)
+            d1 = json.loads(json_1.read_text(encoding="utf-8"))
+            d2 = json.loads(json_2.read_text(encoding="utf-8"))
+            self.assertEqual(d1["kill_score"], d2["kill_score"])
+            self.assertEqual(d1["counts"], d2["counts"])
+            self.assertEqual(
+                [(m["id"], m["fingerprint"], m["status"]) for m in d1["mutants"]],
+                [(m["id"], m["fingerprint"], m["status"]) for m in d2["mutants"]],
+            )
+
+            self.assertEqual(ttt.main([*common, "--jobs", "1", "--format", "sarif", "--output", str(sarif_1)]), 0)
+            self.assertEqual(ttt.main([*common, "--jobs", "2", "--format", "sarif", "--output", str(sarif_2)]), 0)
+            s1 = json.loads(sarif_1.read_text(encoding="utf-8"))
+            s2 = json.loads(sarif_2.read_text(encoding="utf-8"))
+            self.assertEqual(s1["runs"][0]["results"], s2["runs"][0]["results"])
+
+            self.assertEqual(ttt.main([*common, "--jobs", "0"]), 2)
+
 
 class TestSkillCopyParity(unittest.TestCase):
     def test_all_three_skill_copies_are_identical(self) -> None:

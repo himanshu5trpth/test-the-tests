@@ -107,6 +107,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_subparser: bool = False)
     p.add_argument("--operators", metavar="LIST", default=sup if is_subparser else None, help="Comma-separated mutation operators to enable.")
     p.add_argument("--max-mutants", type=int, metavar="N", default=sup if is_subparser else None, help="Maximum mutants to generate (default: 80).")
     p.add_argument("--timeout", type=float, metavar="SEC", default=sup if is_subparser else None, help="Per-mutant test timeout in seconds (default: 3.0).")
+    p.add_argument("--jobs", "-j", type=int, metavar="N", default=sup if is_subparser else None, help="Number of parallel worker slots for mutant execution (default: 1).")
     p.add_argument("--baseline", metavar="FILE", default=sup if is_subparser else None, help="Compare against a baseline JSON and fail on score drops or new survivors.")
     p.add_argument("--fail-under", type=int, metavar="SCORE", default=sup if is_subparser else None, help="Exit with code 1 if Kill Score is below SCORE.")
     p.add_argument("--config", metavar="FILE", default=sup if is_subparser else None, help="Path to JSON configuration file.")
@@ -192,6 +193,12 @@ def main(argv: list[str] | None = None) -> int:
     timeout = getattr(args, "timeout", None)
     if timeout is None:
         timeout = float(cfg.get("timeout", 3.0))
+    jobs = getattr(args, "jobs", None)
+    if jobs is None:
+        jobs = int(cfg.get("jobs", 1))
+    if jobs < 1:
+        sys.stderr.write(f"Configuration error: --jobs must be >= 1 (got {jobs}).\n")
+        return 2
     baseline_file = getattr(args, "baseline", None) or cfg.get("baseline")
     fail_under = getattr(args, "fail_under", None)
     if fail_under is None:
@@ -257,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=timeout,
                 baseline_path=baseline_file,
                 dry_run=dry_run,
+                jobs=jobs,
             )
             _write_or_print(_format_report(report, fmt, verbose=verbose, quiet=quiet), output_path, dry_run=dry_run)
             return 0
@@ -272,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                 operators=operators,
                 max_mutants=max_mutants,
                 timeout=timeout,
+                jobs=jobs,
             )
             if fmt == "json":
                 text = render_json(report, extra=summary)
@@ -305,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
             diff_only=diff_only,
             dry_run=dry_run,
             skip_uncovered=skip_uncovered,
+            jobs=jobs,
         )
 
         if args.command == "baseline":

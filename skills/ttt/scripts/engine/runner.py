@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -380,6 +382,90 @@ def save_cached_snapshot(target_path: Path, report: ScanReport) -> None:
     p.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
 
 
+def _prepare_sandbox_env(
+    sandbox_root: Path,
+    project_root: Path,
+    rel_tests: Path,
+    target_files: list[Path],
+) -> tuple[Path, Path, list[Path]]:
+    sandbox_tests = sandbox_root / rel_tests
+    extra_pp = [sandbox_root]
+    src_dir = sandbox_root / "src"
+    if src_dir.is_dir():
+        extra_pp.insert(0, src_dir)
+    for tf in target_files:
+        rel_parent = tf.resolve().parent.relative_to(project_root)
+        cand_dir = sandbox_root / rel_parent
+        if cand_dir not in extra_pp:
+            extra_pp.append(cand_dir)
+    return sandbox_root, sandbox_tests, extra_pp
+
+
+def _execute_mutant_in_sandbox(
+    *,
+    mid: str,
+    cand: CandidateMutant,
+    project_root: Path,
+    sandbox_root: Path,
+    sandbox_tests: Path,
+    extra_pp: list[Path],
+    mapped_orig: list[Path],
+    mapped_names: list[str],
+    runner: str,
+    timeout: float,
+    baseline_tests_run: int,
+) -> Mutant:
+    sandbox_mapped: list[Path] | None = None
+    if mapped_orig:
+        sandbox_mapped = [sandbox_root / p.resolve().relative_to(project_root) for p in mapped_orig]
+
+    sandbox_file = sandbox_root / cand.file.resolve().relative_to(project_root)
+    original_text = sandbox_file.read_text(encoding="utf-8")
+    try:
+        sandbox_file.write_text(cand.mutated_source, encoding="utf-8")
+        _clear_pycache_for(sandbox_file)
+        cmd = _build_test_command(runner, sandbox_root, sandbox_tests, sandbox_mapped)
+        m_rc, m_out, m_err, m_ms, m_to = _run_subprocess(
+            cmd,
+            cwd=sandbox_root,
+            timeout=timeout,
+            extra_pythonpath=extra_pp,
+        )
+    finally:
+        sandbox_file.write_text(original_text, encoding="utf-8")
+        _clear_pycache_for(sandbox_file)
+
+    if m_to:
+        status = "TIMEOUT"
+        reason = f"Test execution timed out after {timeout:.1f}s (possible infinite loop)."
+    elif m_rc != 0:
+        status = "KILLED"
+        reason = _extract_failure_reason(m_out, m_err)
+    elif cand.equivalent_hint:
+        status = "UNKNOWN"
+        reason = cand.equivalent_hint
+    else:
+        status = "SURVIVED"
+        tested_count = _parse_test_count(runner, m_out, m_err) or baseline_tests_run
+        reason = f"All {tested_count} executed test(s) still passed with mutated logic."
+
+    return Mutant(
+        id=mid,
+        file=cand.rel_path,
+        function=cand.function,
+        line=cand.line,
+        col=cand.col,
+        operator=cand.operator,
+        original=cand.original,
+        mutated=cand.mutated,
+        diff=cand.diff,
+        status=status,
+        reason=reason,
+        duration_ms=round(m_ms, 2),
+        matched_tests=mapped_names,
+    )
+
+
 def run_mutation_scan(
     target: str | Path,
     *,
@@ -393,8 +479,11 @@ def run_mutation_scan(
     preferred_runner: str | None = None,
     save_snapshot: bool = True,
     skip_uncovered: bool = False,
+    jobs: int = 1,
 ) -> ScanReport:
     """Run baseline tests and AST mutation testing inside an isolated temporary copy."""
+    if jobs < 1:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
     target_path = Path(target).resolve()
     if not target_path.exists():
         raise FileNotFoundError(f"Target path not found: {target_path}")
@@ -491,16 +580,9 @@ def run_mutation_scan(
         _copy_workspace_to_sandbox(project_root, sandbox_root)
 
         rel_tests = tests_path.relative_to(project_root)
-        sandbox_tests = sandbox_root / rel_tests
-        extra_pp = [sandbox_root]
-        src_dir = sandbox_root / "src"
-        if src_dir.is_dir():
-            extra_pp.insert(0, src_dir)
-        for tf in target_files:
-            rel_parent = tf.resolve().parent.relative_to(project_root)
-            cand_dir = sandbox_root / rel_parent
-            if cand_dir not in extra_pp:
-                extra_pp.append(cand_dir)
+        sandbox_root, sandbox_tests, extra_pp = _prepare_sandbox_env(
+            sandbox_root, project_root, rel_tests, target_files
+        )
 
         covered_lines: dict[str, set[int]] | None = None
         if skip_uncovered:
@@ -592,8 +674,11 @@ def run_mutation_scan(
             )
 
         skipped_uncovered = 0
-        for idx, cand in enumerate(candidates, start=1):
-            mid = f"MUT-{idx:03d}"
+        ordered_results: list[Mutant | None] = [None] * len(candidates)
+        pending_tasks: list[tuple[int, str, CandidateMutant, list[Path], list[str]]] = []
+
+        for pos, cand in enumerate(candidates):
+            mid = f"MUT-{pos + 1:03d}"
             fn_short = cand.function.split(".")[-1]
             mapped_orig = (
                 test_mapping.get(f"{cand.rel_path}:{fn_short}")
@@ -601,26 +686,21 @@ def run_mutation_scan(
                 or []
             )
             mapped_names = [p.name for p in mapped_orig]
-            sandbox_mapped: list[Path] | None = None
-            if mapped_orig:
-                sandbox_mapped = [sandbox_root / p.resolve().relative_to(project_root) for p in mapped_orig]
 
             if cand.compile_error:
-                mutants.append(
-                    Mutant(
-                        id=mid,
-                        file=cand.rel_path,
-                        function=cand.function,
-                        line=cand.line,
-                        col=cand.col,
-                        operator=cand.operator,
-                        original=cand.original,
-                        mutated=cand.mutated,
-                        diff=cand.diff,
-                        status="INVALID",
-                        reason=cand.compile_error,
-                        matched_tests=mapped_names,
-                    )
+                ordered_results[pos] = Mutant(
+                    id=mid,
+                    file=cand.rel_path,
+                    function=cand.function,
+                    line=cand.line,
+                    col=cand.col,
+                    operator=cand.operator,
+                    original=cand.original,
+                    mutated=cand.mutated,
+                    diff=cand.diff,
+                    status="INVALID",
+                    reason=cand.compile_error,
+                    matched_tests=mapped_names,
                 )
                 continue
 
@@ -635,57 +715,7 @@ def run_mutation_scan(
                         "during baseline trace."
                     )
                     skipped_uncovered += 1
-                mutants.append(
-                    Mutant(
-                        id=mid,
-                        file=cand.rel_path,
-                        function=cand.function,
-                        line=cand.line,
-                        col=cand.col,
-                        operator=cand.operator,
-                        original=cand.original,
-                        mutated=cand.mutated,
-                        diff=cand.diff,
-                        status=status,
-                        reason=reason,
-                        duration_ms=0.0,
-                        matched_tests=mapped_names,
-                    )
-                )
-                continue
-
-            sandbox_file = sandbox_root / cand.file.resolve().relative_to(project_root)
-            original_text = sandbox_file.read_text(encoding="utf-8")
-            try:
-                sandbox_file.write_text(cand.mutated_source, encoding="utf-8")
-                _clear_pycache_for(sandbox_file)
-                cmd = _build_test_command(runner, sandbox_root, sandbox_tests, sandbox_mapped)
-                m_rc, m_out, m_err, m_ms, m_to = _run_subprocess(
-                    cmd,
-                    cwd=sandbox_root,
-                    timeout=timeout,
-                    extra_pythonpath=extra_pp,
-                )
-            finally:
-                sandbox_file.write_text(original_text, encoding="utf-8")
-                _clear_pycache_for(sandbox_file)
-
-            if m_to:
-                status = "TIMEOUT"
-                reason = f"Test execution timed out after {timeout:.1f}s (possible infinite loop)."
-            elif m_rc != 0:
-                status = "KILLED"
-                reason = _extract_failure_reason(m_out, m_err)
-            elif cand.equivalent_hint:
-                status = "UNKNOWN"
-                reason = cand.equivalent_hint
-            else:
-                status = "SURVIVED"
-                tested_count = _parse_test_count(runner, m_out, m_err) or baseline.tests_run
-                reason = f"All {tested_count} executed test(s) still passed with mutated logic."
-
-            mutants.append(
-                Mutant(
+                ordered_results[pos] = Mutant(
                     id=mid,
                     file=cand.rel_path,
                     function=cand.function,
@@ -697,10 +727,70 @@ def run_mutation_scan(
                     diff=cand.diff,
                     status=status,
                     reason=reason,
-                    duration_ms=round(m_ms, 2),
+                    duration_ms=0.0,
                     matched_tests=mapped_names,
                 )
-            )
+                continue
+
+            pending_tasks.append((pos, mid, cand, mapped_orig, mapped_names))
+
+        worker_count = min(jobs, len(pending_tasks))
+        if worker_count <= 1:
+            for pos, mid, cand, mapped_orig, mapped_names in pending_tasks:
+                ordered_results[pos] = _execute_mutant_in_sandbox(
+                    mid=mid,
+                    cand=cand,
+                    project_root=project_root,
+                    sandbox_root=sandbox_root,
+                    sandbox_tests=sandbox_tests,
+                    extra_pp=extra_pp,
+                    mapped_orig=mapped_orig,
+                    mapped_names=mapped_names,
+                    runner=runner,
+                    timeout=timeout,
+                    baseline_tests_run=baseline.tests_run,
+                )
+        else:
+            slot_queue: queue.Queue[tuple[Path, Path, list[Path]]] = queue.Queue()
+            slot_queue.put((sandbox_root, sandbox_tests, extra_pp))
+            for slot_idx in range(1, worker_count):
+                worker_root = Path(tmp) / f"worker_{slot_idx}" / "repo"
+                shutil.copytree(sandbox_root, worker_root)
+                slot_queue.put(_prepare_sandbox_env(worker_root, project_root, rel_tests, target_files))
+
+            def _run_in_slot(
+                mid: str,
+                cand: CandidateMutant,
+                mapped_orig: list[Path],
+                mapped_names: list[str],
+            ) -> Mutant:
+                w_root, w_tests, w_pp = slot_queue.get()
+                try:
+                    return _execute_mutant_in_sandbox(
+                        mid=mid,
+                        cand=cand,
+                        project_root=project_root,
+                        sandbox_root=w_root,
+                        sandbox_tests=w_tests,
+                        extra_pp=w_pp,
+                        mapped_orig=mapped_orig,
+                        mapped_names=mapped_names,
+                        runner=runner,
+                        timeout=timeout,
+                        baseline_tests_run=baseline.tests_run,
+                    )
+                finally:
+                    slot_queue.put((w_root, w_tests, w_pp))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    (pos, pool.submit(_run_in_slot, mid, cand, mapped_orig, mapped_names))
+                    for pos, mid, cand, mapped_orig, mapped_names in pending_tasks
+                ]
+                for pos, fut in futures:
+                    ordered_results[pos] = fut.result()
+
+        mutants = [m for m in ordered_results if m is not None]
 
     if skipped_uncovered > 0:
         notes.append(
