@@ -143,6 +143,7 @@ ttt doctor
 | `ttt suggest [TARGET]` | Rank surviving mutants by defect risk and draft concrete assertion stubs |
 | `ttt verify [TARGET]` | Rerun baseline and mutants after test edits to show before/after Kill Score delta |
 | `ttt baseline [TARGET]` | Save `.ttt/baseline.json` so `--baseline` ratchets scores in CI |
+| `ttt import CACHE_PATH` | Import an existing `mutmut` or `cosmic-ray` cache for HTML, SARIF, or `--suggest` output without rerunning mutants |
 | `ttt demo` | Run an offline autopsy against the bundled `examples/mirage-tax` fixture |
 | `ttt install-host HOST --workspace DIR` | Copy portable `/ttt` skill files into `claude`, `antigravity`, `codex`, or `cursor` |
 | `ttt doctor` | Inspect Python version, `unittest`, optional `pytest`/`mutmut`, `git`, and demo fixture |

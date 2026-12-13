@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ for cand in CANDIDATE_SRC_DIRS:
 
 import ttt  # noqa: E402
 from engine import runner as engine_runner  # noqa: E402
+from engine.adapters import import_external_report  # noqa: E402
 from engine.models import DEFAULT_OPERATORS  # noqa: E402
 from engine.mutator import generate_mutants  # noqa: E402
 from engine.runner import run_mutation_scan  # noqa: E402
@@ -689,6 +691,151 @@ class TestMod(unittest.TestCase):
             self.assertEqual(s1["runs"][0]["results"], s2["runs"][0]["results"])
 
             self.assertEqual(ttt.main([*common, "--jobs", "0"]), 2)
+
+
+class TestExternalCacheAdapters(unittest.TestCase):
+    def test_import_mutmut_sqlite_and_v3_meta_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pricing.py").write_text(
+                "def discount(price: int) -> int:\n"
+                "    if price >= 100:\n"
+                "        return price - 10\n"
+                "    return price\n",
+                encoding="utf-8",
+            )
+            db_path = root / ".mutmut-cache"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE sourcefile (id INTEGER PRIMARY KEY, filename TEXT, hash TEXT);
+                CREATE TABLE line (id INTEGER PRIMARY KEY, sourcefile INTEGER, line TEXT, line_number INTEGER);
+                CREATE TABLE mutant (id INTEGER PRIMARY KEY, line INTEGER, "index" INTEGER, tested_against_hash TEXT, status TEXT);
+                INSERT INTO sourcefile VALUES (1, 'pricing.py', 'abc');
+                INSERT INTO line VALUES (1, 1, '    if price >= 100:', 2);
+                INSERT INTO line VALUES (2, 1, '        return price - 10', 3);
+                INSERT INTO mutant VALUES (1, 1, 0, 'abc', 'ok_killed');
+                INSERT INTO mutant VALUES (2, 2, 0, 'abc', 'bad_survived');
+                INSERT INTO mutant VALUES (3, 2, 1, 'abc', 'bad_timeout');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            report = import_external_report(db_path, source_root=root)
+            self.assertEqual(report.runner, "mutmut")
+            self.assertEqual(report.counts["KILLED"], 1)
+            self.assertEqual(report.counts["SURVIVED"], 1)
+            self.assertEqual(report.counts["TIMEOUT"], 1)
+            self.assertEqual(report.kill_score, 50)
+            survivor = next(m for m in report.mutants if m.status == "SURVIVED")
+            self.assertEqual(survivor.function, "discount")
+            self.assertGreater(survivor.risk_score, 0)
+            self.assertTrue(survivor.suggested_assertion)
+
+            html_out = root / "mutmut.html"
+            sarif_out = root / "mutmut.sarif"
+            sug_out = root / "mutmut_suggest.txt"
+            self.assertEqual(
+                ttt.main(["import", str(db_path), "--source-root", str(root), "--format", "html", "--output", str(html_out)]),
+                0,
+            )
+            self.assertIn("Mutation Autopsy Report", html_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                ttt.main(["import", str(db_path), "--format", "sarif", "--output", str(sarif_out)]),
+                0,
+            )
+            sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+            self.assertEqual(
+                ttt.main(["import", str(db_path), "--source-root", str(root), "--suggest", "--output", str(sug_out)]),
+                0,
+            )
+            self.assertIn("Assertion Suggestions", sug_out.read_text(encoding="utf-8"))
+
+            # mutmut v3 .meta directory
+            v3_dir = root / "mutants"
+            v3_dir.mkdir()
+            (v3_dir / "pricing.py.meta").write_text(
+                json.dumps(
+                    {
+                        "exit_code_by_key": {
+                            "pricing.x_discount__mutmut_1": 1,
+                            "pricing.x_discount__mutmut_2": 0,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v3_report = import_external_report(v3_dir, source="auto")
+            self.assertEqual(v3_report.counts["KILLED"], 1)
+            self.assertEqual(v3_report.counts["SURVIVED"], 1)
+            self.assertEqual(v3_report.kill_score, 50)
+            self.assertEqual(v3_report.mutants[0].function, "discount")
+
+    def test_import_cosmic_ray_sqlite_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "math_ops.py").write_text(
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n",
+                encoding="utf-8",
+            )
+            session_db = root / "session.sqlite"
+            conn = sqlite3.connect(str(session_db))
+            conn.executescript(
+                """
+                CREATE TABLE work_items (job_id TEXT PRIMARY KEY);
+                CREATE TABLE mutations (
+                    job_id TEXT,
+                    module_path TEXT,
+                    operator_name TEXT,
+                    occurrence INTEGER,
+                    start_pos_row INTEGER,
+                    start_pos_col INTEGER,
+                    end_pos_row INTEGER,
+                    end_pos_col INTEGER
+                );
+                CREATE TABLE work_results (
+                    job_id TEXT PRIMARY KEY,
+                    worker_outcome TEXT,
+                    output TEXT,
+                    test_outcome TEXT,
+                    diff TEXT
+                );
+                INSERT INTO work_items VALUES ('job-1'), ('job-2'), ('job-3'), ('job-4');
+                INSERT INTO mutations VALUES
+                    ('job-1', 'math_ops.py', 'core/ReplaceAddWithSub', 0, 2, 11, 2, 16),
+                    ('job-2', 'math_ops.py', 'core/NumberReplacer', 0, 2, 11, 2, 16),
+                    ('job-3', 'math_ops.py', 'core/BreakContinue', 0, 2, 4, 2, 10),
+                    ('job-4', 'math_ops.py', 'core/ExceptionReplacer', 0, 2, 4, 2, 10);
+                INSERT INTO work_results VALUES
+                    ('job-1', 'normal', '', 'killed', '--- a/math_ops.py\n+++ b/math_ops.py\n-    return a + b\n+    return a - b\n'),
+                    ('job-2', 'normal', '', 'survived', '--- a/math_ops.py\n+++ b/math_ops.py\n-    return a + b\n+    return a + 1\n'),
+                    ('job-3', 'timeout', '', 'incompetent', ''),
+                    ('job-4', 'exception', 'syntax error', 'incompetent', '');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            report = import_external_report(session_db, source="auto", source_root=root)
+            self.assertEqual(report.runner, "cosmic-ray")
+            self.assertEqual(report.counts["KILLED"], 1)
+            self.assertEqual(report.counts["SURVIVED"], 1)
+            self.assertEqual(report.counts["TIMEOUT"], 1)
+            self.assertEqual(report.counts["INVALID"], 1)
+            self.assertEqual(report.kill_score, 50)
+            survivor = next(m for m in report.mutants if m.status == "SURVIVED")
+            self.assertEqual(survivor.function, "add")
+            self.assertEqual(survivor.original, "return a + b")
+            self.assertEqual(survivor.mutated, "return a + 1")
+
+            self.assertEqual(
+                ttt.main(["import", str(session_db), "--from", "cosmic-ray", "--fail-under", "80", "--quiet"]),
+                1,
+            )
 
 
 class TestSkillCopyParity(unittest.TestCase):
