@@ -754,7 +754,7 @@ class TestExternalCacheAdapters(unittest.TestCase):
             )
             self.assertIn("Assertion Suggestions", sug_out.read_text(encoding="utf-8"))
 
-            # mutmut v3 .meta directory
+            # mutmut v3 .meta directory covering real exit codes and class-method keys
             v3_dir = root / "mutants"
             v3_dir.mkdir()
             (v3_dir / "pricing.py.meta").write_text(
@@ -762,17 +762,42 @@ class TestExternalCacheAdapters(unittest.TestCase):
                     {
                         "exit_code_by_key": {
                             "pricing.x_discount__mutmut_1": 1,
-                            "pricing.x_discount__mutmut_2": 0,
+                            "pricing.x_discount__mutmut_2": 3,
+                            "pricing.x_discount__mutmut_3": 0,
+                            "pricing.x\u01c1Calc\u01c1mul__mutmut_1": 36,
+                            "x\u01c1Calc\u01c1mul__mutmut_2": 24,
+                            "pricing.x\u01c1Calc\u01c1mul__mutmut_3": 152,
+                            "pricing.x\u01c1Calc\u01c1mul__mutmut_4": 255,
+                            "pricing.x\u01c1Calc\u01c1div__mutmut_1": 5,
+                            "pricing.x\u01c1Calc\u01c1div__mutmut_2": 33,
+                            "pricing.x\u01c1Calc\u01c1sub__mutmut_1": None,
                         }
                     }
                 ),
                 encoding="utf-8",
             )
             v3_report = import_external_report(v3_dir, source="auto")
-            self.assertEqual(v3_report.counts["KILLED"], 1)
-            self.assertEqual(v3_report.counts["SURVIVED"], 1)
-            self.assertEqual(v3_report.kill_score, 50)
-            self.assertEqual(v3_report.mutants[0].function, "discount")
+            by_key = {m.original: m for m in v3_report.mutants}
+            self.assertEqual(by_key["pricing.x_discount__mutmut_1"].status, "KILLED")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_2"].status, "KILLED")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_3"].status, "SURVIVED")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].status, "TIMEOUT")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].function, "Calc.mul")
+            self.assertEqual(by_key["x\u01c1Calc\u01c1mul__mutmut_2"].status, "TIMEOUT")
+            self.assertEqual(by_key["x\u01c1Calc\u01c1mul__mutmut_2"].function, "Calc.mul")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_3"].status, "TIMEOUT")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_4"].status, "TIMEOUT")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1div__mutmut_1"].status, "SURVIVED")
+            self.assertIn("no tests", by_key["pricing.x\u01c1Calc\u01c1div__mutmut_1"].reason)
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1div__mutmut_2"].status, "SURVIVED")
+            self.assertIn("no tests", by_key["pricing.x\u01c1Calc\u01c1div__mutmut_2"].reason)
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1sub__mutmut_1"].status, "UNKNOWN")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1sub__mutmut_1"].function, "Calc.sub")
+            self.assertIn("not checked", by_key["pricing.x\u01c1Calc\u01c1sub__mutmut_1"].reason)
+            self.assertEqual(v3_report.counts["KILLED"], 2)
+            self.assertEqual(v3_report.counts["SURVIVED"], 3)
+            self.assertEqual(v3_report.counts["TIMEOUT"], 4)
+            self.assertEqual(v3_report.counts["UNKNOWN"], 1)
 
     def test_import_cosmic_ray_sqlite_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -787,15 +812,17 @@ class TestExternalCacheAdapters(unittest.TestCase):
             conn.executescript(
                 """
                 CREATE TABLE work_items (job_id TEXT PRIMARY KEY);
-                CREATE TABLE mutations (
-                    job_id TEXT,
+                CREATE TABLE mutation_specs (
+                    job_id TEXT PRIMARY KEY,
                     module_path TEXT,
                     operator_name TEXT,
+                    operator_args TEXT,
                     occurrence INTEGER,
                     start_pos_row INTEGER,
                     start_pos_col INTEGER,
                     end_pos_row INTEGER,
-                    end_pos_col INTEGER
+                    end_pos_col INTEGER,
+                    definition_name TEXT
                 );
                 CREATE TABLE work_results (
                     job_id TEXT PRIMARY KEY,
@@ -805,11 +832,11 @@ class TestExternalCacheAdapters(unittest.TestCase):
                     diff TEXT
                 );
                 INSERT INTO work_items VALUES ('job-1'), ('job-2'), ('job-3'), ('job-4');
-                INSERT INTO mutations VALUES
-                    ('job-1', 'math_ops.py', 'core/ReplaceAddWithSub', 0, 2, 11, 2, 16),
-                    ('job-2', 'math_ops.py', 'core/NumberReplacer', 0, 2, 11, 2, 16),
-                    ('job-3', 'math_ops.py', 'core/BreakContinue', 0, 2, 4, 2, 10),
-                    ('job-4', 'math_ops.py', 'core/ExceptionReplacer', 0, 2, 4, 2, 10);
+                INSERT INTO mutation_specs VALUES
+                    ('job-1', 'math_ops.py', 'core/ReplaceAddWithSub', '{}', 0, 2, 11, 2, 16, 'add'),
+                    ('job-2', 'math_ops.py', 'core/NumberReplacer', '{}', 0, 2, 11, 2, 16, NULL),
+                    ('job-3', 'math_ops.py', 'core/BreakContinue', '{}', 0, 2, 4, 2, 10, 'add'),
+                    ('job-4', 'math_ops.py', 'core/ExceptionReplacer', '{}', 0, 2, 4, 2, 10, 'add');
                 INSERT INTO work_results VALUES
                     ('job-1', 'normal', '', 'killed', '--- a/math_ops.py\n+++ b/math_ops.py\n-    return a + b\n+    return a - b\n'),
                     ('job-2', 'normal', '', 'survived', '--- a/math_ops.py\n+++ b/math_ops.py\n-    return a + b\n+    return a + 1\n'),
@@ -827,6 +854,7 @@ class TestExternalCacheAdapters(unittest.TestCase):
             self.assertEqual(report.counts["TIMEOUT"], 1)
             self.assertEqual(report.counts["INVALID"], 1)
             self.assertEqual(report.kill_score, 50)
+            self.assertTrue(all(m.file == "math_ops.py" and m.line == 2 for m in report.mutants))
             survivor = next(m for m in report.mutants if m.status == "SURVIVED")
             self.assertEqual(survivor.function, "add")
             self.assertEqual(survivor.original, "return a + b")

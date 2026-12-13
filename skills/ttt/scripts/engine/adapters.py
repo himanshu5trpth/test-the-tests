@@ -29,15 +29,52 @@ _MUTMUT_STATUS_MAP: dict[str, str] = {
     "invalid": "INVALID",
 }
 
-_MUTMUT_V3_EXIT_MAP: dict[int, str] = {
-    0: "SURVIVED",
-    1: "KILLED",
-    3: "TIMEOUT",
-    33: "UNKNOWN",
-    35: "UNKNOWN",
-    36: "UNKNOWN",
-    -1: "INVALID",
+_MUTMUT_V3_EXIT_STATUS: dict[int | None, str] = {
+    1: "killed",
+    3: "killed",
+    0: "survived",
+    5: "no tests",
+    2: "check was interrupted by user",
+    None: "not checked",
+    33: "no tests",
+    34: "skipped",
+    35: "suspicious",
+    36: "timeout",
+    37: "caught by type check",
+    -24: "timeout",
+    24: "timeout",
+    152: "timeout",
+    255: "timeout",
+    -11: "segfault",
+    -9: "segfault",
 }
+
+_MUTMUT_V3_STATUS_TO_TTT: dict[str, str] = {
+    "killed": "KILLED",
+    "survived": "SURVIVED",
+    "no tests": "SURVIVED",
+    "timeout": "TIMEOUT",
+    "not checked": "UNKNOWN",
+    "skipped": "UNKNOWN",
+    "suspicious": "UNKNOWN",
+    "check was interrupted by user": "UNKNOWN",
+    "segfault": "INVALID",
+    "caught by type check": "INVALID",
+}
+
+_MUTMUT_CLASS_SEP = "\u01c1"
+
+
+def _parse_mutmut_v3_function(key: str) -> str:
+    """Extract function or `Class.method` name from a mutmut 3 mutant key."""
+    base = key.split("__mutmut_", 1)[0]
+    segment = base.rsplit(".", 1)[-1]
+    if segment.startswith(f"x{_MUTMUT_CLASS_SEP}"):
+        parts = [part for part in segment[2:].split(_MUTMUT_CLASS_SEP) if part]
+        return ".".join(parts) if parts else "<module>"
+    if segment.startswith("x_"):
+        return segment[2:] or "<module>"
+    return "<module>"
 
 
 def _resolve_function_name(file_path: str, line_no: int, source_root: Path | None) -> str:
@@ -115,7 +152,7 @@ def detect_cache_source(cache_path: str | Path) -> str:
 
     if {"mutant", "sourcefile"}.issubset(tables) or "mutant" in tables:
         return "mutmut"
-    if {"work_items", "work_results"}.issubset(tables) or "mutations" in tables:
+    if {"work_items", "work_results"}.issubset(tables) or "mutation_specs" in tables or "mutations" in tables:
         return "cosmic-ray"
     raise ValueError(
         f"Unrecognized SQLite mutation cache schema in {p} (tables: {', '.join(sorted(tables)) or 'none'})."
@@ -194,12 +231,10 @@ def _load_mutmut_meta_files(meta_paths: list[Path], source_root: Path | None) ->
             except ValueError:
                 pass
         for key, code in sorted(exit_codes.items()):
-            code_int = int(code) if code is not None else -1
-            status = _MUTMUT_V3_EXIT_MAP.get(code_int, "KILLED" if code_int > 0 else "UNKNOWN")
-            fn_name = "<module>"
-            if ".x_" in key:
-                after = key.split(".x_", 1)[1]
-                fn_name = after.split("__mutmut_", 1)[0] or "<module>"
+            code_val = None if code is None else int(code)
+            raw_status = _MUTMUT_V3_EXIT_STATUS.get(code_val, "suspicious")
+            status = _MUTMUT_V3_STATUS_TO_TTT.get(raw_status, "UNKNOWN")
+            fn_name = _parse_mutmut_v3_function(str(key))
             mutants.append(
                 Mutant(
                     id=str(key),
@@ -209,10 +244,13 @@ def _load_mutmut_meta_files(meta_paths: list[Path], source_root: Path | None) ->
                     col=0,
                     operator="mutmut",
                     original=str(key),
-                    mutated=f"mutmut exit_code={code_int}",
+                    mutated=f"mutmut exit_code={code_val}",
                     diff="",
                     status=status,
-                    reason=f"Imported from mutmut v3 meta ({meta_file.name}, exit_code={code_int}).",
+                    reason=(
+                        f"Imported from mutmut v3 meta ({meta_file.name}, "
+                        f"exit_code={code_val}, status={raw_status})."
+                    ),
                 )
             )
     return mutants
@@ -381,7 +419,7 @@ def load_cosmic_ray_report(
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         res_tbl = tables.get("work_results")
-        mut_tbl = tables.get("mutations")
+        mut_tbl = tables.get("mutation_specs") or tables.get("mutations")
         item_tbl = tables.get("work_items")
         if not res_tbl or (not mut_tbl and not item_tbl):
             raise ValueError(f"SQLite file {p} does not match the cosmic-ray session schema.")
@@ -400,10 +438,11 @@ def load_cosmic_ray_report(
             col_col = "m.start_pos_col" if "start_pos_col" in mut_cols else "0"
             op_col = "m.operator_name" if "operator_name" in mut_cols else "'cosmic-ray'"
             mod_col = "m.module_path" if "module_path" in mut_cols else "''"
+            def_col = "m.definition_name" if "definition_name" in mut_cols else "''"
             query = (
                 f"SELECT r.job_id AS job_id, {mod_col} AS module_path, {op_col} AS operator_name, "
-                f"{row_col} AS line_no, {col_col} AS col_no, {worker_col} AS worker_outcome, "
-                f"{test_col} AS test_outcome, {diff_col} AS diff, {out_col} AS output "
+                f"{row_col} AS line_no, {col_col} AS col_no, {def_col} AS definition_name, "
+                f"{worker_col} AS worker_outcome, {test_col} AS test_outcome, {diff_col} AS diff, {out_col} AS output "
                 f'FROM "{res_tbl}" r '
                 f'LEFT JOIN "{mut_tbl}" m ON r.job_id = m.{join_key}'
             )
@@ -416,8 +455,8 @@ def load_cosmic_ray_report(
             col_col = "w.start_pos_col" if "start_pos_col" in item_cols else "0"
             query = (
                 f"SELECT r.job_id AS job_id, {mod_col} AS module_path, {op_col} AS operator_name, "
-                f"{row_col} AS line_no, {col_col} AS col_no, {worker_col} AS worker_outcome, "
-                f"{test_col} AS test_outcome, {diff_col} AS diff, {out_col} AS output "
+                f"{row_col} AS line_no, {col_col} AS col_no, '' AS definition_name, "
+                f"{worker_col} AS worker_outcome, {test_col} AS test_outcome, {diff_col} AS diff, {out_col} AS output "
                 f'FROM "{res_tbl}" r '
                 f'LEFT JOIN "{item_tbl}" w ON r.job_id = w.job_id'
             )
@@ -436,7 +475,8 @@ def load_cosmic_ray_report(
         op_name = str(row["operator_name"] or "cosmic-ray")
         diff_text = str(row["diff"] or "")
         orig, mut = _extract_diff_snippets(diff_text)
-        fn_name = _resolve_function_name(filename, line_no, root)
+        def_name = str(row["definition_name"] or "").strip()
+        fn_name = def_name or _resolve_function_name(filename, line_no, root)
         raw_mutants.append(
             Mutant(
                 id=str(row["job_id"]),
