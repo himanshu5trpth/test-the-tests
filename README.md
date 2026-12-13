@@ -154,6 +154,7 @@ Supported options:
 - `--operators LIST`: Comma-separated subset of the 8 AST mutation operators.
 - `--max-mutants N`: Cap the maximum number of mutants generated per scan (default `80`).
 - `--timeout SEC`: Set per-mutant execution timeout in seconds (default `3.0`).
+- `--jobs N` / `-j N`: Execute mutants concurrently across `N` isolated temporary sandbox copies while preserving deterministic report ordering (default `1`).
 - `--baseline FILE`: Compare against a saved baseline JSON and exit 1 on score drops or new survivors.
 - `--fail-under SCORE`: Exit 1 if Mutation Kill Score falls below `SCORE`.
 - `--config FILE`: Load default options from a JSON config file (see `test-the-tests/assets/ttt.config.example.json`).
