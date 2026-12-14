@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import shutil
 import sqlite3
@@ -884,6 +886,21 @@ class TestExternalCacheAdapters(unittest.TestCase):
                 ttt.main(["import", str(session_db), "--from", "cosmic-ray", "--fail-under", "80", "--quiet"]),
                 1,
             )
+
+    def test_import_corrupt_sqlite_reports_clean_cli_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt_db = Path(tmp) / "corrupt.sqlite"
+            corrupt_db.write_bytes(b"not a valid sqlite database file at all")
+
+            for source in ("mutmut", "cosmic-ray", "auto"):
+                with self.assertRaises(ValueError):
+                    import_external_report(corrupt_db, source=source)
+
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf):
+                    rc = ttt.main(["import", str(corrupt_db), "--from", source])
+                self.assertEqual(rc, 2)
+                self.assertIn("Error:", stderr_buf.getvalue())
 
 
 class TestSkillCopyParity(unittest.TestCase):

@@ -341,9 +341,10 @@ def load_mutmut_report(
             notes=[f"Imported {len(mutants)} mutant(s) from mutmut metadata file {p.name} (0 tests re-run)."],
         )
 
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
         tables = {
             str(r[0]).lower(): str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -422,8 +423,11 @@ def load_mutmut_report(
                         reason=f"Imported from mutmut cache (status={raw_status}).",
                     )
                 )
+    except sqlite3.DatabaseError as err:
+        raise ValueError(f"Invalid or corrupt mutmut SQLite cache at {p}: {err}") from err
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     return _finalize_imported_report(
         cache_path=p,
@@ -459,9 +463,10 @@ def load_cosmic_ray_report(
 
     root = Path(source_root).resolve() if source_root else p.resolve().parent
 
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
         tables = {
             str(r[0]).lower(): str(r[0])
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -509,8 +514,11 @@ def load_cosmic_ray_report(
                 f'LEFT JOIN "{item_tbl}" w ON r.job_id = w.job_id'
             )
             rows = conn.execute(query).fetchall()
+    except sqlite3.DatabaseError as err:
+        raise ValueError(f"Invalid or corrupt cosmic-ray SQLite session at {p}: {err}") from err
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     raw_mutants: list[Mutant] = []
     for row in rows:
