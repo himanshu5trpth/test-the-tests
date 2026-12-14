@@ -754,10 +754,10 @@ class TestExternalCacheAdapters(unittest.TestCase):
             )
             self.assertIn("Assertion Suggestions", sug_out.read_text(encoding="utf-8"))
 
-            # mutmut v3 .meta directory covering real exit codes and class-method keys
+            # mutmut v3 .meta directory covering real exit codes, source_span_by_key, and class-method keys
             v3_dir = root / "mutants"
-            v3_dir.mkdir()
-            (v3_dir / "pricing.py.meta").write_text(
+            (v3_dir / "src").mkdir(parents=True)
+            (v3_dir / "src" / "pricing.py.meta").write_text(
                 json.dumps(
                     {
                         "exit_code_by_key": {
@@ -771,18 +771,32 @@ class TestExternalCacheAdapters(unittest.TestCase):
                             "pricing.x\u01c1Calc\u01c1div__mutmut_1": 5,
                             "pricing.x\u01c1Calc\u01c1div__mutmut_2": 33,
                             "pricing.x\u01c1Calc\u01c1sub__mutmut_1": None,
-                        }
+                        },
+                        "source_span_by_key": {
+                            "pricing.x_discount__mutmut_1": [3, 8, 3, 22],
+                            "pricing.x_discount__mutmut_3": [3, 15, 3, 25],
+                            "pricing.x\u01c1Calc\u01c1mul__mutmut_1": [6, 11, 6, 18],
+                        },
                     }
                 ),
                 encoding="utf-8",
             )
-            v3_report = import_external_report(v3_dir, source="auto")
+            v3_report = import_external_report(v3_dir, source="auto", source_root=root)
             by_key = {m.original: m for m in v3_report.mutants}
+            self.assertEqual(by_key["pricing.x_discount__mutmut_1"].file, "src/pricing.py")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_1"].line, 3)
+            self.assertEqual(by_key["pricing.x_discount__mutmut_1"].col, 8)
             self.assertEqual(by_key["pricing.x_discount__mutmut_1"].status, "KILLED")
             self.assertEqual(by_key["pricing.x_discount__mutmut_2"].status, "KILLED")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_2"].line, 1)
             self.assertEqual(by_key["pricing.x_discount__mutmut_3"].status, "SURVIVED")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_3"].file, "src/pricing.py")
+            self.assertEqual(by_key["pricing.x_discount__mutmut_3"].line, 3)
             self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].status, "TIMEOUT")
             self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].function, "Calc.mul")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].file, "src/pricing.py")
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].line, 6)
+            self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_1"].col, 11)
             self.assertEqual(by_key["x\u01c1Calc\u01c1mul__mutmut_2"].status, "TIMEOUT")
             self.assertEqual(by_key["x\u01c1Calc\u01c1mul__mutmut_2"].function, "Calc.mul")
             self.assertEqual(by_key["pricing.x\u01c1Calc\u01c1mul__mutmut_3"].status, "TIMEOUT")
@@ -798,6 +812,12 @@ class TestExternalCacheAdapters(unittest.TestCase):
             self.assertEqual(v3_report.counts["SURVIVED"], 3)
             self.assertEqual(v3_report.counts["TIMEOUT"], 4)
             self.assertEqual(v3_report.counts["UNKNOWN"], 1)
+
+            # Direct single .meta file import also strips the mutants/ prefix cleanly.
+            single_report = import_external_report(v3_dir / "src" / "pricing.py.meta", source="mutmut")
+            single_by_key = {m.original: m for m in single_report.mutants}
+            self.assertEqual(single_by_key["pricing.x_discount__mutmut_3"].file, "src/pricing.py")
+            self.assertEqual(single_by_key["pricing.x_discount__mutmut_3"].line, 3)
 
     def test_import_cosmic_ray_sqlite_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

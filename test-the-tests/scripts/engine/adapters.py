@@ -217,31 +217,78 @@ def _finalize_imported_report(
     )
 
 
-def _load_mutmut_meta_files(meta_paths: list[Path], source_root: Path | None) -> list[Mutant]:
+def _parse_source_span(span: Any) -> tuple[int, int]:
+    """Parse a mutmut 3 `source_span_by_key` entry into 1-based `(line, col)`."""
+    if isinstance(span, (list, tuple)) and len(span) >= 2:
+        try:
+            line = int(span[0])
+            col = int(span[1])
+            return (line if line > 0 else 1, col if col >= 0 else 0)
+        except (TypeError, ValueError):
+            return (1, 0)
+    if isinstance(span, dict) and "start_line" in span:
+        try:
+            line = int(span["start_line"])
+            col = int(span.get("start_column", 0))
+            return (line if line > 0 else 1, col if col >= 0 else 0)
+        except (TypeError, ValueError):
+            return (1, 0)
+    return (1, 0)
+
+
+def _meta_rel_path(meta_file: Path, meta_root: Path | None, source_root: Path | None) -> str:
+    resolved = meta_file.resolve()
+    if meta_root is not None:
+        try:
+            return resolved.relative_to(meta_root.resolve()).as_posix().removesuffix(".meta")
+        except ValueError:
+            pass
+    for parent in resolved.parents:
+        if parent.name == "mutants":
+            return resolved.relative_to(parent).as_posix().removesuffix(".meta")
+    if source_root is not None:
+        try:
+            rel = resolved.relative_to(source_root.resolve()).as_posix().removesuffix(".meta")
+            return rel.removeprefix("mutants/")
+        except ValueError:
+            pass
+    return meta_file.name.removesuffix(".meta")
+
+
+def _load_mutmut_meta_files(
+    meta_paths: list[Path],
+    source_root: Path | None,
+    *,
+    meta_root: Path | None = None,
+) -> list[Mutant]:
     mutants: list[Mutant] = []
     for meta_file in sorted(meta_paths):
         data = json.loads(meta_file.read_text(encoding="utf-8"))
         exit_codes = data.get("exit_code_by_key") or {}
         if not isinstance(exit_codes, dict):
             continue
-        rel_file = meta_file.name.removesuffix(".meta")
-        if source_root is not None:
-            try:
-                rel_file = meta_file.resolve().relative_to(source_root.resolve()).as_posix().removesuffix(".meta")
-            except ValueError:
-                pass
+        source_spans = data.get("source_span_by_key") or {}
+        if not isinstance(source_spans, dict):
+            source_spans = {}
+        durations = data.get("durations_by_key") or {}
+        if not isinstance(durations, dict):
+            durations = {}
+        rel_file = _meta_rel_path(meta_file, meta_root, source_root)
         for key, code in sorted(exit_codes.items()):
             code_val = None if code is None else int(code)
             raw_status = _MUTMUT_V3_EXIT_STATUS.get(code_val, "suspicious")
             status = _MUTMUT_V3_STATUS_TO_TTT.get(raw_status, "UNKNOWN")
             fn_name = _parse_mutmut_v3_function(str(key))
+            line_no, col_no = _parse_source_span(source_spans.get(key))
+            dur = durations.get(key)
+            duration_ms = round(float(dur) * 1000.0, 2) if isinstance(dur, (int, float)) else 0.0
             mutants.append(
                 Mutant(
                     id=str(key),
                     file=rel_file,
                     function=fn_name,
-                    line=1,
-                    col=0,
+                    line=line_no,
+                    col=col_no,
                     operator="mutmut",
                     original=str(key),
                     mutated=f"mutmut exit_code={code_val}",
@@ -251,6 +298,7 @@ def _load_mutmut_meta_files(meta_paths: list[Path], source_root: Path | None) ->
                         f"Imported from mutmut v3 meta ({meta_file.name}, "
                         f"exit_code={code_val}, status={raw_status})."
                     ),
+                    duration_ms=duration_ms,
                 )
             )
     return mutants
@@ -276,7 +324,7 @@ def load_mutmut_report(
             meta_files = sorted(p.rglob("*.meta"))
             if not meta_files:
                 raise FileNotFoundError(f"No .mutmut-cache or *.meta files found under: {p}")
-            mutants = _load_mutmut_meta_files(meta_files, root)
+            mutants = _load_mutmut_meta_files(meta_files, root, meta_root=p)
             return _finalize_imported_report(
                 cache_path=p,
                 source_name="mutmut",
