@@ -16,7 +16,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from engine.baseline import save_baseline
+from engine.adapters import import_external_report
+from engine.baseline import compare_with_baseline, save_baseline
 from engine.hosts import HOST_TARGETS, install_for_host
 from engine.models import ALIAS, DEFAULT_OPERATORS, PROJECT_NAME, TAGLINE, VERSION, VERBOSE_QUIPS
 from engine.reporters import (
@@ -156,6 +157,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("target_pos", nargs="?", default=None, help="Target file or directory (default: .).")
     p_base.add_argument("--dest", default=".ttt/baseline.json", help="Baseline destination file (default: .ttt/baseline.json).")
 
+    p_imp = sub.add_parser("import", parents=[sub_common], help="Import an existing mutmut or cosmic-ray cache for HTML, SARIF, or suggest output.")
+    p_imp.add_argument("cache_path", help="Path to a .mutmut-cache SQLite file, mutmut v3 mutants/ directory, or cosmic-ray SQLite session.")
+    p_imp.add_argument(
+        "--from",
+        dest="import_source",
+        choices=["auto", "mutmut", "cosmic-ray"],
+        default="auto",
+        help="External cache format (default: auto-detect).",
+    )
+    p_imp.add_argument("--source-root", metavar="DIR", default=None, help="Optional project root used to resolve function names from source files.")
+    p_imp.add_argument("--suggest", action="store_true", default=False, help="Render ranked survivor assertion suggestions (when --format is terminal).")
+
     sub.add_parser("demo", parents=[sub_common], help="Run offline autopsy against the bundled mirage-tax fixture.")
 
     p_host = sub.add_parser("install-host", parents=[sub_common], help="Install portable /ttt skill into claude, antigravity, codex, or cursor.")
@@ -269,6 +282,25 @@ def main(argv: list[str] | None = None) -> int:
             _write_or_print(_format_report(report, fmt, verbose=verbose, quiet=quiet), output_path, dry_run=dry_run)
             return 0
 
+        if args.command == "import":
+            report = import_external_report(
+                args.cache_path,
+                source=args.import_source,
+                source_root=args.source_root,
+            )
+            if baseline_file:
+                report.baseline_diff = compare_with_baseline(report, Path(baseline_file))
+            if args.suggest and fmt == "terminal":
+                text = render_suggest_terminal(report, verbose=verbose)
+            else:
+                text = _format_report(report, fmt, verbose=verbose, quiet=quiet)
+            _write_or_print(text, output_path, dry_run=dry_run)
+            if not dry_run and fail_under is not None and report.kill_score < fail_under:
+                return 1
+            if not dry_run and report.baseline_diff and report.baseline_diff.get("regressed"):
+                return 1
+            return 0
+
         target = _resolve_target_arg(args, cfg)
 
         if args.command == "verify":
@@ -345,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         if not dry_run and report.baseline_diff and report.baseline_diff.get("regressed"):
             return 1
         return 0
-    except FileNotFoundError as err:
+    except (FileNotFoundError, ValueError) as err:
         sys.stderr.write(f"Error: {err}\n")
         return 2
 
